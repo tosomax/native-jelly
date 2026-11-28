@@ -189,6 +189,9 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 }
 
+/* Defined below with the other log helpers; needed here for the EVENT lines. */
+static void sink_log(const char *fmt, ...);
+
 /* pcmhd_lock must be held. type_name comes from the public gst_event_type_get_name(), never a
  * donor enum. Every event reaching the probe is counted first; only the lines are bounded. */
 static void log_probe_event_locked(uint64_t session, const char *type_name) {

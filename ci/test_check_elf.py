@@ -396,6 +396,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn('EVENT session=%llu type=%s t=%llums', hook)
         self.assertIn('EVENT session=%llu suppressed after %u events', hook)
         self.assertIn("log_probe_event_locked(session, type_name)", hook)
+        self.assertLess(hook.index("static void sink_log(const char *fmt, ...);"),
+                        hook.index("static void log_probe_event_locked(uint64_t session"),
+                        "sink_log() must be declared before log_probe_event_locked uses it (-Werror)")
         self.assertIn('"stream-start"', hook)
         self.assertIn('"flush-start"', hook)
         self.assertIn('"flush-stop"', hook)
