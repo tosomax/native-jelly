@@ -1002,10 +1002,10 @@ static void test_two_appsrc_probes_are_kept(void) {
   /* Both probes still inject a 192k CAPS to the downstream peer, never to their own pad. */
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(last_send_pad == &audio_queue_pad && last_sent->caps->structure->rate == 192000);
   assert(invoke_src_event(src_probes[find_src_probe(&appsrc_video_element.pad)].pad,
-                          "GstEventCaps", &st) == PCMHD_PROBE_OK);
+                          "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(last_send_pad == &audio_queue_pad && audio_queue_pad.named.refs == 0);
 
   /* A fifth distinct appsrc cannot displace the four installed probes. */
