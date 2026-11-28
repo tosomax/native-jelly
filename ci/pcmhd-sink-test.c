@@ -50,6 +50,7 @@ struct GstPad {
   unsigned long id;
   int (*callback)(GstPad *, void *, void *);
   void *user;
+  GstElement *parent;
 };
 
 struct GstElement {
@@ -81,6 +82,10 @@ static int make_calls_create; /* fake real make calls the create wrapper interna
 static int probe_symbols_missing;
 static int add_probe_fail;
 static int add_probe_calls;
+/* The LG renderer opens after creation: the property only round-trips while a CAPS event runs. */
+static int property_ready_on_caps;
+static int caps_in_progress;
+static int pad_get_parent_missing; /* model a firmware that exports only the macro target */
 static int send_result;
 static int send_calls;
 static int nested_return;
@@ -135,7 +140,16 @@ static void fake_g_free(void *ptr) { (void)ptr; }
 static GstPad *fake_get_static_pad(GstElement *sink, const char *name) {
   assert(name && !strcmp(name, "sink"));
   sink->pad.refs++;
+  sink->pad.parent = sink;
   return &sink->pad;
+}
+
+/* gst_pad_get_parent (macro) / gst_object_get_parent (exported) return a full reference. */
+static GstElement *fake_pad_get_parent(GstPad *pad) {
+  if (!pad || !pad->parent)
+    return 0;
+  pad->parent->refs++;
+  return pad->parent;
 }
 
 static unsigned long fake_add_probe(GstPad *pad, unsigned int mask, int (*callback)(GstPad *, void *, void *), void *user, void (*destroy)(void *)) {
@@ -218,10 +232,12 @@ static int fake_structure_get_boolean(const GstStructure *st, const char *field,
   return 0;
 }
 static void fake_mini_object_unref(void *object) { assert(object == &carrier_caps); }
+/* Both GstPad and GstElement start with a reference count. */
+struct FakeRefObject { int refs; };
 static void fake_object_unref(void *object) {
-  GstPad *pad = object;
-  assert(pad->refs > 0);
-  pad->refs--;
+  struct FakeRefObject *o = object;
+  assert(o && o->refs > 0);
+  o->refs--;
 }
 static void fake_g_object_set(void *object, const char *property, ...) {
   GstElement *sink = object;
@@ -231,6 +247,8 @@ static void fake_g_object_set(void *object, const char *property, ...) {
   int value = va_arg(args, int);
   (void)va_arg(args, int); /* documented varargs terminator */
   va_end(args);
+  if (property_ready_on_caps && !caps_in_progress)
+    return; /* renderer not open yet: the setter would silently fail */
   if (sink->has_property)
     sink->property = value;
 }
@@ -242,6 +260,10 @@ static void fake_g_object_get(void *object, const char *property, ...) {
   int *value = va_arg(args, int *);
   (void)va_arg(args, int); /* documented varargs terminator */
   va_end(args);
+  if (property_ready_on_caps && !caps_in_progress) {
+    *value = 0; /* the cached flag is still false before CAPS */
+    return;
+  }
   if (sink->has_property)
     *value = sink->property;
 }
@@ -264,6 +286,8 @@ void *__wrap_dlsym(void *handle, const char *name) {
   if (!strcmp(name, "g_type_instance_get_class")) return 0;
   if (probe_symbols_missing) return 0;
   SYM("gst_element_get_static_pad", fake_get_static_pad);
+  if (!strcmp(name, "gst_pad_get_parent")) return pad_get_parent_missing ? 0 : (void *)fake_pad_get_parent;
+  SYM("gst_object_get_parent", fake_pad_get_parent);
   SYM("gst_pad_add_probe", fake_add_probe);
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
@@ -326,6 +350,9 @@ static void reset(void) {
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
   make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
+  property_ready_on_caps = 0;
+  caps_in_progress = 0;
+  pad_get_parent_missing = 0;
   send_result = 1;
   send_calls = 0;
   nested_return = -1;
@@ -339,7 +366,8 @@ static int install_for_test(void) {
   assert(made);
   assert(make_calls == 1);
   assert(probe_pad && probe_id && probe_pad->probes == 1 && probe_pad->refs == 1);
-  assert(element.property == 1 || replacement_element.property == 1);
+  /* Creation no longer touches pcm-multi-ch; it is set on CAPS. */
+  assert(element.property == 0 && replacement_element.property == 0);
   return 0;
 }
 
@@ -348,7 +376,10 @@ static int invoke_caps(GstStructure *st) {
   GstEvent event = { FAKE_CAPS_EVENT_TYPE, &caps };
   FakeProbeInfo info = { &event };
   assert(probe_pad && probe_pad->callback);
-  return probe_pad->callback(probe_pad, &info, probe_pad->user);
+  caps_in_progress = 1;
+  int got = probe_pad->callback(probe_pad, &info, probe_pad->user);
+  caps_in_progress = 0;
+  return got;
 }
 
 static void expect_caps(int expected, GstStructure *st, const char *what) {
@@ -526,11 +557,17 @@ static void test_rejected_replacement_preserves_original_and_refuses_feed(void) 
 }
 
 static void test_missing_property_and_unexpected_caps_refuse_feed(void) {
+  /* A missing property no longer refuses at creation; it refuses on CAPS and preserves the event. */
   reset();
   element.has_property = 0;
   armed = 1;
   assert(gst_element_factory_make("audiosink", 0));
-  assert(refused_calls == 1 && !probe_pad && element.pad.refs == 0);
+  assert(refused_calls == 0 && probe_pad && probe_pad->probes == 1);
+  GstStructure missing;
+  base_caps(&missing, 0);
+  expect_caps(PCMHD_PROBE_OK, &missing, "pcm-multi-ch missing on CAPS preserves original");
+  assert(refused_calls == 1 && ready_calls == 0 && send_calls == 0 && armed == 0);
+  nj_pcmhd_disarm();
 
   reset();
   install_for_test();
@@ -543,6 +580,31 @@ static void test_missing_property_and_unexpected_caps_refuse_feed(void) {
   nj_pcmhd_disarm();
 }
 
+static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
+  /* fallback=1 models GStreamer 1.x: only gst_object_get_parent is exported, the public
+   * gst_pad_get_parent is a macro. Both paths must reach the same CAPS-time handshake. */
+  for (int fallback = 0; fallback <= 1; fallback++) {
+    reset();
+    pad_get_parent_missing = fallback;
+    property_ready_on_caps = 1;
+    armed = 1;
+    assert(gst_element_factory_make("audiosink", 0));
+    assert(refused_calls == 0 && probe_pad && probe_pad->probes == 1);
+    assert(strstr(hook_log_blob, "audiosink found: probe"));
+    assert(!strstr(hook_log_blob, "pcm-multi-ch verified on CAPS"));
+    assert(element.property == 0); /* creation must not touch the property */
+
+    GstStructure st;
+    base_caps(&st, 0);
+    expect_caps(PCMHD_PROBE_DROP, &st, "pcm-multi-ch becomes true on CAPS");
+    assert(strstr(hook_log_blob, "pcm-multi-ch on CAPS = 1"));
+    assert(strstr(hook_log_blob, "pcm-multi-ch verified on CAPS"));
+    assert(element.property == 1 && ready_calls == 1 && refused_calls == 0 && send_calls == 1);
+    assert(element.refs == 0); /* the parent reference from get_parent was released */
+    nj_pcmhd_disarm();
+  }
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -551,6 +613,7 @@ int main(void) {
   test_caps_false_absent_nonboolean_incomplete_and_complete();
   test_rejected_replacement_preserves_original_and_refuses_feed();
   test_missing_property_and_unexpected_caps_refuse_feed();
+  test_multi_ch_is_set_on_caps_not_at_creation();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

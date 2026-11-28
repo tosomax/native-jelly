@@ -76,8 +76,9 @@ resettato; su errore di trasporto o teardown non viene fatto il flush.
 crea `audiosink` con il modo armato:
 
 1. ottiene il pad `sink` con `gst_element_get_static_pad` (una reference transfer-full);
-2. installa una probe `EVENT_DOWNSTREAM|EVENT_FLUSH`;
-3. imposta `pcm-multi-ch=true`;
+2. installa una probe `EVENT_DOWNSTREAM|EVENT_FLUSH` — **senza toccare `pcm-multi-ch`**;
+3. quando arriva un evento CAPS, risale al sink con `gst_pad_get_parent`/`gst_object_get_parent`,
+   imposta e verifica `pcm-multi-ch=true`, rilascia il parent e solo poi prosegue;
 4. valida le caps in ingresso campo per campo;
 5. sostituisce solo `audio/x-raw S16LE 192000 8ch` con:
 
@@ -90,6 +91,14 @@ data-channels=(int)8, data-bps=(int)16
 
 `es` assente, `es=false`, `es` non booleano oppure `es=true` con campi carrier incompleti/sbagliati
 richiedono tutti la riscrittura. Solo `es=true` con **tutti** i valori attesi bypassa la riscrittura.
+
+Il timing della proprietà è cambiato dopo l'ispezione read-only del sink 33.31.68
+(`docs/agent-reports/lg-sink-33.31.68-inspection.md`) e l'esito diagnostico
+(`docs/evidence/pcmhd-sink-diag-dts-dtshd-result.md`): il setter LG fallisce finché l'handle del
+renderer non è aperto, quindi il round trip alla creazione non può funzionare. Il donor
+`dts_restore_plus` imposta il flag quando le CAPS raggiungono il sink. Se il valore letto su CAPS non
+è `1`, la probe preserva l'evento originale, disarma e non alimenta carrier: il fail-closed resta
+identico. Nessun `STREAM_START` è stato aggiunto in questa patch (CAPS-only).
 
 Se `gst_pad_send_event()` rifiuta la caps sostitutiva, la probe restituisce `GST_PAD_PROBE_OK`:
 l'evento originale non viene droppato. Rust viene disarmato e il demuxer non alimenta altro carrier.
@@ -114,8 +123,13 @@ La revisione non legge più `GstPadProbeInfo.data` o `GstEvent.type` a offset ha
 
 - `gst_pad_probe_info_get_event()`;
 - `gst_event_get_type()` + `gst_event_type_get_name()` (nessun valore enum numerico);
-- `g_object_set()` + `g_object_get()` per impostare e verificare `pcm-multi-ch`; le macro
-  `G_OBJECT_GET_CLASS`/`G_TYPE_INSTANCE_GET_CLASS` non sono simboli esportati e non vengono risolte;
+- `g_object_set()` + `g_object_get()` per impostare e verificare `pcm-multi-ch` **sull'evento CAPS**;
+  le macro `G_OBJECT_GET_CLASS`/`G_TYPE_INSTANCE_GET_CLASS` non sono simboli esportati e non vengono
+  risolte;
+- `gst_pad_get_parent()` per risalire al sink dal pad nella callback: è API pubblica ma in
+  GStreamer 1.x è una macro (`gst_object_get_parent(GST_OBJECT_CAST(pad))`), quindi il codice prova
+  il nome richiesto e ripiega sul simbolo esportato `gst_object_get_parent`. Il riferimento pieno
+  viene rilasciato con `gst_object_unref`;
 - `gst_structure_get_boolean/int/uint/uint64/string()` per validare i campi;
 - `gst_pad_remove_probe()` con il prototipo pubblico `void`.
 - `gst_object_get_name()` per il nome del factory nel wrapper `create`: è un simbolo esportato da
@@ -185,11 +199,12 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 `/tmp/nativejelly-pcmhd-sink.log` (copia secondaria):
 
 - `symbols resolved through public GStreamer/GObject APIs`;
-- `audiosink found: probe ...`;
+- `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto);
+- `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
   campi data;
 - `replacement carrier CAPS accepted downstream (send_event=1); original dropped`;
-- oppure `REFUSED ...`.
+- oppure `REFUSED ... pcm-multi-ch not true on CAPS` (con evento originale preservato).
 
 La riga di accettazione dimostra il ritorno del downstream, non che il parser LG abbia decodificato
 correttamente. La conferma finale resta AVR + log device.
@@ -226,13 +241,17 @@ senza nascondere una chiamata `audiosink` successiva a una chiamata `identity`.
    trigger è esplicito e il feed ora è bloccato prima dell'accettazione CAPS.
 2. **Sink target**: il file esatto `libgstlgaudiosink.so` 33.31.68 non è nel corpus. Nessun hash
    allowlist è stato inventato.
-3. **Callsite**: l'interposizione effettiva di libpf non è dimostrata staticamente; il timeout
-   fail-closed impedisce il feed ma non prova il percorso.
+3. **Callsite**: il run diagnostico `dts-pcm-sink-diag` ha mostrato `HOOK create factory=audiosink
+   armed=1`, quindi libpf usa `gst_element_factory_create`. Il timeout fail-closed resta la rete di
+   sicurezza se la probe non viene raggiunta.
 4. **EOF**: l'ultimo chunk parziale è padded a 32 ms; può aggiungere silenzio finale, ma non perde
    frame DTS.
 5. **Read-ahead**: il carrier è 3 MB/s; la coda audio passa a 4 MiB solo in questa modalità diretta.
 6. **TrueHD/MAT**: fuori scope. Il trigger riguarda solo DTS.
 7. **Verifiche**: nessuna build Rust/C/ARM, nessun test host eseguito, nessun IPK, nessuna TV.
+8. **Timing CAPS-only**: il donor imposta la proprietà anche prima di un nuovo `STREAM_START`
+   quando il renderer viene riaperto; questa patch minima non copre quel caso. Un resume/seek
+   andrà misurato separatamente.
 
 ---
 
@@ -276,3 +295,18 @@ contatori atomici riportati nel messaggio di rifiuto. Aggiornati `Makefile`, `ci
 `ci/test_check_elf.py`, `ci/pcmhd-sink-test.c` e il verificatore statico. Nessuna modifica a caps,
 feed, timeout o gate. Questa lane non ha toolchain (`make`, `cargo`, `cc` assenti): non sono stati
 eseguiti compilazione C, harness C, build ARM, IPK, deploy o TV; restano da fare sui gate di CI.
+
+### Aggiornamento alla revisione `dts-pcm-caps-diag`
+
+`pcm-multi-ch` non viene più impostato/verificato in `install_locked()`: la probe viene solo
+installata. Sul primo evento CAPS la callback risale al sink con
+`gst_pad_get_parent`/`gst_object_get_parent`, imposta e verifica la proprietà, logga il valore e
+solo dopo valida/riscrive le caps; su valore diverso da `1` preserva l'evento originale e disarma.
+Aggiornati harness C, test del gate ELF, verificatore statico e questo documento. `PCMHD_CAPS`,
+validazione 192 kHz/8ch, timeout 10 s, gate armed e divieto di feed prima di `PCMHD_SINK_READY`
+sono invariati. Nessuna patch `STREAM_START` in questa revisione.
+
+Nota API: `gst_pad_get_parent` è pubblica ma è una macro in GStreamer 1.x
+(`gst_object_get_parent(GST_OBJECT_CAST(pad))`), non un simbolo `.dynsym`; il codice tenta il nome
+richiesto e ripiega su `gst_object_get_parent`, verificato esportato dalla libgstreamer dell'host.
+L'harness esercita entrambi i casi. Nessuna build/toolchain disponibile in questa lane.

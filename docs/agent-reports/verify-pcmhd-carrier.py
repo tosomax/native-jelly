@@ -153,7 +153,18 @@ check('hook balances pad refs and disarms', 's.object_ref(pad)' not in hook and 
 check('remove_probe has the public void ABI', 'typedef void (*remove_probe_fn)' in hook)
 check('hook sets and verifies pcm-multi-ch through exported GObject functions',
       'dlsym(gobj, "g_object_set")' in hook and 'dlsym(gobj, "g_object_get")' in hook
-      and 'pcm_multi_ch != 1' in hook)
+      and 'return value == 1;' in hook)
+check('hook resolves gst_pad_get_parent with a gst_object_get_parent fallback',
+      'get_parent_fn get_parent;' in hook
+      and 'dlsym(gst, "gst_pad_get_parent")' in hook
+      and 'dlsym(gst, "gst_object_get_parent")' in hook)
+check('pcm-multi-ch is set/verified on CAPS, never at element creation',
+      'verify_multi_ch_on_caps_locked(pad, session)' in hook
+      and hook.index('verify_multi_ch_on_caps_locked(pad, session)') < hook.index('state = is_our_pcm(caps);')
+      and 'audiosink found: probe %lu on sink pad"' in hook
+      and 'pcm-multi-ch set/get verified' not in hook
+      and 'pcm-multi-ch verified on CAPS' in hook
+      and 'pcm-multi-ch not true on CAPS' in hook)
 check('hook does not resolve non-exported GLib class macros',
       'g_type_instance_get_class' not in hook and 'g_object_class_find_property' not in hook)
 check('hook is inert without the armed flag', '!nj_pcmhd_armed_load()' in hook)

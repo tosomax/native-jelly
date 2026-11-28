@@ -10,8 +10,9 @@
  *   - Built/exported only with the Rust `devtriggers` feature (see Makefile).
  *   - Disarmed calls resolve only the real factory function and forward it. No probe symbol is
  *     required, so an unrelated GStreamer pipeline cannot be broken by this diagnostic.
- *   - Event/probe access uses public GStreamer functions; the sink property is verified through
- *     exported GObject set/get functions, not donor struct offsets or non-exported GLib macros.
+ *   - Event/probe access uses public GStreamer functions; `pcm-multi-ch` is set/verified on the
+ *     CAPS event (after the renderer is open) through exported GObject set/get functions, not donor
+ *     struct offsets or non-exported GLib macros.
  *   - Rust does not feed a carrier chunk until this probe reports accepted carrier CAPS. Missing
  *     interposition, unexpected caps, a missing property, or a rejected replacement all fail closed.
  *   - Both factory wrappers forward unconditionally; arming only adds the probe installation.
@@ -77,6 +78,8 @@ typedef GstElement *(*create_fn)(GstElementFactory *, const char *);
 typedef char *(*object_get_name_fn)(void *);
 typedef void (*g_free_fn)(void *);
 typedef GstPad *(*get_pad_fn)(GstElement *, const char *);
+/* gst_pad_get_parent (a macro in GStreamer 1.x) and gst_object_get_parent share this ABI. */
+typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
@@ -107,6 +110,7 @@ struct syms {
   object_get_name_fn object_get_name;
   g_free_fn g_free_sym;
   get_pad_fn get_static_pad;
+  get_parent_fn get_parent;
   add_probe_fn add_probe;
   remove_probe_fn remove_probe;
   send_event_fn send_event;
@@ -366,6 +370,17 @@ static int resolve_probe_locked(void) {
   SYM(mini_object_unref, "gst_mini_object_unref");
   SYM(object_unref, "gst_object_unref");
 #undef SYM
+  /* gst_pad_get_parent is PUBLIC API but a macro in GStreamer 1.x:
+   *   #define gst_pad_get_parent(pad) gst_object_get_parent (GST_OBJECT_CAST (pad))
+   * so only gst_object_get_parent is in .dynsym. Try the requested name first, then the macro
+   * target; neither is optional for the CAPS-time property handshake. */
+  *(void **)(&s.get_parent) = dlsym(gst, "gst_pad_get_parent");
+  if (!s.get_parent)
+    *(void **)(&s.get_parent) = dlsym(gst, "gst_object_get_parent");
+  if (!s.get_parent) {
+    sink_log("NOT ARMED: libgstreamer has no gst_pad_get_parent/gst_object_get_parent");
+    return 0;
+  }
   *(void **)(&s.g_object_set) = dlsym(gobj, "g_object_set");
   *(void **)(&s.g_object_get) = dlsym(gobj, "g_object_get");
   if (!s.g_object_set || !s.g_object_get) {
@@ -442,6 +457,23 @@ static void log_caps(uint64_t session, GstCaps *caps, int state) {
            acmod, (unsigned long long)mask, state);
 }
 
+/* CAPS-only timing, as in the donor: LG's renderer is not open at element creation, so
+ * pcm-multi-ch must be set when CAPS reaches the pad. Called with pcmhd_lock held, so a concurrent
+ * disarm cannot remove or unref the pad while its parent is used. Returns 0 on any failure. */
+static int verify_multi_ch_on_caps_locked(GstPad *pad, uint64_t session) {
+  if (!s.get_parent || !s.g_object_set || !s.g_object_get)
+    return 0;
+  GstElement *sink = s.get_parent(pad);
+  if (!sink)
+    return 0;
+  s.g_object_set(sink, "pcm-multi-ch", 1, 0);
+  int value = -1;
+  s.g_object_get(sink, "pcm-multi-ch", &value, 0);
+  sink_log("session=%llu pcm-multi-ch on CAPS = %d", (unsigned long long)session, value);
+  s.object_unref(sink); /* transfer-full from gst_pad_get_parent/gst_object_get_parent */
+  return value == 1;
+}
+
 static int on_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
   GstEvent *event;
@@ -459,6 +491,21 @@ static int on_event(GstPad *pad, void *info, void *user) {
   s.event_parse_caps(event, &caps);
   if (!caps)
     return PCMHD_PROBE_OK;
+
+  /* The renderer is open by the time CAPS arrive. Set/verify the property HERE, never at creation,
+   * and preserve the original event on any failure (fail-closed, no feed). */
+  pthread_mutex_lock(&pcmhd_lock);
+  int still_armed = nj_pcmhd_armed_load() && session == nj_pcmhd_session_load();
+  int prop_ok = still_armed ? verify_multi_ch_on_caps_locked(pad, session) : 0;
+  pthread_mutex_unlock(&pcmhd_lock);
+  if (!still_armed)
+    return PCMHD_PROBE_OK;
+  if (!prop_ok) {
+    refuse_carrier(session, "pcm-multi-ch not true on CAPS");
+    return PCMHD_PROBE_OK;
+  }
+  sink_log("session=%llu pcm-multi-ch verified on CAPS", (unsigned long long)session);
+
   state = is_our_pcm(caps);
   if (atomic_fetch_add_explicit(&told_caps, 1, memory_order_relaxed) == 0)
     log_caps(session, caps, state);
@@ -523,21 +570,9 @@ static void install_locked(GstElement *sink, uint64_t session) {
     refuse_carrier(session, "gst_pad_add_probe failed");
     return;
   }
-  /* G_OBJECT_GET_CLASS/G_TYPE_INSTANCE_GET_CLASS are macros, not exported functions. Verify the
-   * property through the public varargs set/get ABI instead; a missing or write-only property
-   * leaves the sentinel unchanged and fails closed. GLib may log a warning for a missing name. */
-  int pcm_multi_ch = -1;
-  s.g_object_set(sink, "pcm-multi-ch", 1, 0);
-  s.g_object_get(sink, "pcm-multi-ch", &pcm_multi_ch, 0);
-  if (pcm_multi_ch != 1) {
-    s.remove_probe(pad, probe_id);
-    s.object_unref(pad);
-    probe_pad = 0;
-    probe_id = 0;
-    refuse_carrier(session, "audiosink pcm-multi-ch set/get round trip did not return true");
-    return;
-  }
-  sink_log("session=%llu audiosink found: probe %lu on sink pad, pcm-multi-ch set/get verified",
+  /* pcm-multi-ch is deliberately NOT touched here: on this firmware the LG renderer is not open
+   * yet, so the set/get round trip would fail. It is verified on the CAPS event in on_event(). */
+  sink_log("session=%llu audiosink found: probe %lu on sink pad",
            (unsigned long long)session, probe_id);
 }
 

@@ -295,7 +295,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("gst_event_type_get_name", hook)
         self.assertIn('dlsym(gobj, "g_object_set")', hook)
         self.assertIn('dlsym(gobj, "g_object_get")', hook)
-        self.assertIn("pcm_multi_ch != 1", hook)
+        self.assertIn("return value == 1;", hook)
         self.assertNotIn("g_type_instance_get_class", hook)
         self.assertNotIn("g_object_class_find_property", hook)
         self.assertNotIn("PCMHD_EVENT_TYPE_OFFSET", hook)
@@ -311,8 +311,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         resolved = set(re.findall(r'(?:SYM\([^,]+,\s*|dlsym\([^,]+,\s*)"([^"]+)"', hook))
         fakes = set(re.findall(r'SYM\("([^"]+)"', harness))
         # Both factory symbols are resolved only by the interposers; the harness supplies its own
-        # fake real functions for them, outside the SYM() probe-symbol table.
-        self.assertEqual(resolved - {PCMHD_MAKE, PCMHD_CREATE}, fakes)
+        # fake real functions for them, outside the SYM() probe-symbol table. gst_pad_get_parent is
+        # likewise handled by a direct if() in the harness so it can be made absent (macro case).
+        self.assertEqual(resolved - {PCMHD_MAKE, PCMHD_CREATE, "gst_pad_get_parent"}, fakes)
         self.assertFalse(fakes - resolved)
         self.assertNotIn("g_type_instance_get_class", resolved)
         self.assertNotIn("g_type_instance_get_class", fakes)
@@ -334,6 +335,26 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("crate::player::log(&format!(\"pcmhd-sink: {line}\"));", carrier)
         self.assertIn("pub(crate) fn pcmhd_factory_call_counts", carrier)
         self.assertIn("hook_calls={hook_calls} create_calls={create_calls}", feed)
+
+    def test_pcm_multi_ch_is_verified_on_caps_not_at_creation(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        self.assertIn("typedef GstElement *(*get_parent_fn)(void *);", hook)
+        self.assertIn("get_parent_fn get_parent;", hook)
+        self.assertIn('dlsym(gst, "gst_pad_get_parent")', hook)
+        self.assertIn('dlsym(gst, "gst_object_get_parent")', hook)
+        install = hook[hook.index("static void install_locked("):hook.index("void nj_pcmhd_disarm(void)")]
+        self.assertNotIn("g_object_set", install)
+        self.assertNotIn("g_object_get", install)
+        on_event = hook[hook.index("static int on_event("):hook.index("/* pcmhd_lock must be held. get_static_pad")]
+        self.assertIn("pthread_mutex_lock(&pcmhd_lock);", on_event)
+        self.assertIn("verify_multi_ch_on_caps_locked(pad, session)", on_event)
+        self.assertLess(on_event.index("verify_multi_ch_on_caps_locked(pad, session)"),
+                        on_event.index("state = is_our_pcm(caps);"))
+        self.assertIn("pcm-multi-ch verified on CAPS", on_event)
+        self.assertIn("pcm-multi-ch not true on CAPS", on_event)
+        self.assertIn("static GstElement *fake_pad_get_parent(GstPad *pad)", harness)
+        self.assertIn("property_ready_on_caps", harness)
 
     def test_factory_create_interposer_forwards_and_installs_the_same_probe(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
