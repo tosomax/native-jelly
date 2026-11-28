@@ -340,6 +340,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("CAPS case '%s': got=%d expected=%d", harness)
         self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)
         self.assertIn("static const GstStructure *fake_event_get_structure(GstEvent *event)", harness)
+        # The hook releases the sink carrier caps and the appsrc replacement caps; the fake must
+        # accept both, or the harness aborts with exit 134 (seen in CI run 46193566737).
+        self.assertIn("object == &carrier_caps || object == &appsrc_replacement_caps", harness)
         self.assertIn('struct GstEvent {\n  GstStructure *structure;', harness)
         self.assertIn('GstTagList-stream', harness)
         self.assertIn('"stream-collection", "stream-collection"', harness)

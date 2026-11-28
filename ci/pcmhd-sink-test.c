@@ -313,7 +313,11 @@ static int fake_structure_get_boolean(const GstStructure *st, const char *field,
   }
   return 0;
 }
-static void fake_mini_object_unref(void *object) { assert(object == &carrier_caps); }
+/* Two fake caps objects exist: the sink carrier caps and the appsrc 192 kHz replacement. Both are
+ * handed to gst_mini_object_unref by the hook, so both are legitimate release targets. */
+static void fake_mini_object_unref(void *object) {
+  assert(object == &carrier_caps || object == &appsrc_replacement_caps);
+}
 /* Both GstPad and GstElement start with a reference count. */
 struct FakeRefObject { int refs; };
 static void fake_object_unref(void *object) {
