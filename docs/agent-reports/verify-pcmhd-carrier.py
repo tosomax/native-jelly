@@ -145,7 +145,11 @@ check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hoo
 for const, value in (('PCMHD_EVENT_PROBE_MASK', '0x140u'),
                      ('PCMHD_PROBE_OK', '0'), ('PCMHD_PROBE_DROP', '1')):
     check(f'hook constant {const} = {value}', re.search(rf'#define {const} {re.escape(value)}\b', hook) is not None)
-check('hook uses public event/probe accessors', 'gst_pad_probe_info_get_event' in hook and 'gst_event_get_type' in hook)
+check('hook uses public event/probe accessors',
+      'gst_pad_probe_info_get_event' in hook
+      and 'SYM(event_has_name, "gst_event_has_name")' in hook
+      and 'dlsym(gst, "gst_event_get_type")' not in hook
+      and 'dlsym(gst, "gst_event_type_get_name")' not in hook)
 check('hook has no donor event/probe offsets', 'PCMHD_EVENT_TYPE_OFFSET' not in hook and 'PCMHD_PROBE_INFO_DATA_OFFSET' not in hook)
 check('hook validates es=false and incomplete carrier caps', 'structure_get_boolean' in hook and 'carrier_fields_match' in hook)
 check('hook preserves original CAPS on send refusal', 'if (!ok)' in hook and 'return PCMHD_PROBE_OK' in hook)
@@ -207,7 +211,15 @@ check('probe logs every event type with a bounded per-session cap',
       '#define PCMHD_EVENT_LOG_CAP 64' in hook
       and 'EVENT session=%llu type=%s t=%llums' in hook
       and 'EVENT session=%llu suppressed after %u events' in hook
-      and 'log_probe_event_locked(session, type_name)' in hook)
+      and 'log_probe_event_locked(session, label)' in hook)
+check('events are classified with exported gst_event_has_name, not the GType accessor',
+      'event_label_locked(event)' in hook
+      and 's.event_has_name(event, "caps")' in hook
+      and 's.event_has_name(event, "stream-start")' in hook
+      and 's.event_has_name(event, "flush-start")' in hook
+      and 's.event_has_name(event, "flush-stop")' in hook
+      and 's.event_has_name(event, "segment")' in hook
+      and 's.event_has_name(event, "eos")' in hook)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

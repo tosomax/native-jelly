@@ -291,8 +291,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
     def test_c_hook_uses_public_event_abi_and_balanced_pad_ownership(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         self.assertIn("gst_pad_probe_info_get_event", hook)
-        self.assertIn("gst_event_get_type", hook)
-        self.assertIn("gst_event_type_get_name", hook)
+        self.assertIn("gst_event_has_name", hook)
+        self.assertIn('SYM(event_has_name, "gst_event_has_name")', hook)
+        self.assertNotIn('dlsym(gst, "gst_event_get_type")', hook)
+        self.assertNotIn('dlsym(gst, "gst_event_type_get_name")', hook)
         self.assertIn('dlsym(gobj, "g_object_set")', hook)
         self.assertIn('dlsym(gobj, "g_object_get")', hook)
         self.assertIn("return value == 1;", hook)
@@ -318,9 +320,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertNotIn("g_type_instance_get_class", resolved)
         self.assertNotIn("g_type_instance_get_class", fakes)
         self.assertIn("g_object_get", resolved)
-        self.assertIn("replacement_event.type = FAKE_CAPS_EVENT_TYPE", harness)
-        self.assertIn("GstEvent event = { type, &caps }", harness)
+        self.assertIn('replacement_event.name = "caps"', harness)
+        self.assertIn('GstEvent event = { name, &caps }', harness)
         self.assertIn("CAPS case '%s': got=%d expected=%d", harness)
+        self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
@@ -395,7 +398,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("#define PCMHD_EVENT_LOG_CAP 64", hook)
         self.assertIn('EVENT session=%llu type=%s t=%llums', hook)
         self.assertIn('EVENT session=%llu suppressed after %u events', hook)
-        self.assertIn("log_probe_event_locked(session, type_name)", hook)
+        self.assertIn("log_probe_event_locked(session, label)", hook)
+        self.assertIn("event_label_locked(event)", hook)
+        self.assertIn('if (s.event_has_name(event, "segment")) return "segment";', hook)
+        self.assertIn('if (s.event_has_name(event, "eos")) return "eos";', hook)
         self.assertLess(hook.index("static void sink_log(const char *fmt, ...);"),
                         hook.index("static void log_probe_event_locked(uint64_t session"),
                         "sink_log() must be declared before log_probe_event_locked uses it (-Werror)")
@@ -407,7 +413,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("probe removed after %llu ms", hook)
         self.assertIn("pub(crate) fn pcmhd_event_counts", carrier)
         self.assertIn("events={events} caps={caps} start={start} flush={flush}", feed)
-        self.assertIn("FAKE_STREAM_START_EVENT_TYPE", harness)
+        self.assertIn('invoke_event_name("stream-start", &carrier_structure)', harness)
+        self.assertIn('invoke_event_name("flush-start", &carrier_structure)', harness)
+        self.assertIn('assert(!strstr(hook_log_blob, "type=unknown"));', harness)
         self.assertIn("test_event_log_counts_and_probe_timing", harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):

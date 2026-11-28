@@ -86,8 +86,9 @@ typedef int (*send_event_fn)(GstPad *, GstEvent *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
-typedef int (*event_get_type_fn)(const GstEvent *);
-typedef const char *(*event_type_get_name_fn)(int);
+/* gst_event_get_type() is the GType class function in GStreamer 1.x, NOT the event type accessor.
+ * The public, exported way to classify an event without struct offsets is gst_event_has_name(). */
+typedef int (*event_has_name_fn)(const GstEvent *, const char *);
 typedef GstCaps *(*caps_from_string_fn)(const char *);
 typedef GstStructure *(*caps_get_structure_fn)(const GstCaps *, unsigned int);
 typedef const char *(*structure_get_name_fn)(const GstStructure *);
@@ -117,8 +118,7 @@ struct syms {
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
-  event_get_type_fn event_get_type;
-  event_type_get_name_fn event_type_get_name;
+  event_has_name_fn event_has_name;
   caps_from_string_fn caps_from_string;
   caps_get_structure_fn caps_get_structure;
   structure_get_name_fn structure_get_name;
@@ -192,15 +192,31 @@ static uint64_t monotonic_ms(void) {
 /* Defined below with the other log helpers; needed here for the EVENT lines. */
 static void sink_log(const char *fmt, ...);
 
-/* pcmhd_lock must be held. type_name comes from the public gst_event_type_get_name(), never a
- * donor enum. Every event reaching the probe is counted first; only the lines are bounded. */
-static void log_probe_event_locked(uint64_t session, const char *type_name) {
+/* Classify through the public exported gst_event_has_name(). GStreamer 1.x's
+ * gst_event_get_type() is the GType class function, so feeding it to
+ * gst_event_type_get_name() produced "unknown" for real CAPS on the TV.
+ * Stable labels only; no GstEvent struct offsets or numeric enums. */
+static const char *event_label_locked(const GstEvent *event) {
+  if (!s.event_has_name)
+    return "other";
+  if (s.event_has_name(event, "caps")) return "caps";
+  if (s.event_has_name(event, "stream-start")) return "stream-start";
+  if (s.event_has_name(event, "flush-start")) return "flush-start";
+  if (s.event_has_name(event, "flush-stop")) return "flush-stop";
+  if (s.event_has_name(event, "segment")) return "segment";
+  if (s.event_has_name(event, "eos")) return "eos";
+  return "other";
+}
+
+/* pcmhd_lock must be held. `label` comes from event_label_locked() above. Every event reaching the
+ * probe is counted first; only the log lines are bounded. */
+static void log_probe_event_locked(uint64_t session, const char *label) {
   atomic_fetch_add_explicit(&events_total, 1, memory_order_relaxed);
-  if (!strcmp(type_name, "caps"))
+  if (!strcmp(label, "caps"))
     atomic_fetch_add_explicit(&events_caps, 1, memory_order_relaxed);
-  else if (!strcmp(type_name, "stream-start"))
+  else if (!strcmp(label, "stream-start"))
     atomic_fetch_add_explicit(&events_stream_start, 1, memory_order_relaxed);
-  else if (!strcmp(type_name, "flush-start") || !strcmp(type_name, "flush-stop"))
+  else if (!strcmp(label, "flush-start") || !strcmp(label, "flush-stop"))
     atomic_fetch_add_explicit(&events_flush, 1, memory_order_relaxed);
 
   if (event_log_session != session) {
@@ -218,7 +234,7 @@ static void log_probe_event_locked(uint64_t session, const char *type_name) {
   }
   event_log_lines++;
   sink_log("EVENT session=%llu type=%s t=%llums",
-           (unsigned long long)session, type_name,
+           (unsigned long long)session, label,
            (unsigned long long)monotonic_ms());
 }
 
@@ -423,8 +439,7 @@ static int resolve_probe_locked(void) {
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
-  SYM(event_get_type, "gst_event_get_type");
-  SYM(event_type_get_name, "gst_event_type_get_name");
+  SYM(event_has_name, "gst_event_has_name");
   SYM(caps_from_string, "gst_caps_from_string");
   SYM(caps_get_structure, "gst_caps_get_structure");
   SYM(structure_get_name, "gst_structure_get_name");
@@ -545,23 +560,21 @@ static int on_event(GstPad *pad, void *info, void *user) {
   GstEvent *event = 0;
   GstCaps *caps = 0;
   int state;
-  const char *type_name = 0;
+  const char *label = 0;
   /* Log EVERY event reaching the probe — including while disarmed and the nested carrier CAPS —
-   * before any arming check. This is the evidence for "no CAPS within the timeout" versus
-   * "probe removed before CAPS" that the 2026-11-28 TV run could not distinguish. */
-  if (info && s.probe_info_get_event && s.event_get_type && s.event_type_get_name) {
+   * before any arming check. Classification uses gst_event_has_name(), not the GType function. */
+  if (info && s.probe_info_get_event && s.event_has_name) {
     event = s.probe_info_get_event((GstPadProbeInfo *)info);
-    if (event)
-      type_name = s.event_type_get_name(s.event_get_type(event));
-    if (type_name) {
+    if (event) {
       pthread_mutex_lock(&pcmhd_lock);
-      log_probe_event_locked(session, type_name);
+      label = event_label_locked(event);
+      log_probe_event_locked(session, label);
       pthread_mutex_unlock(&pcmhd_lock);
     }
   }
   if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event || in_carrier)
     return PCMHD_PROBE_OK;
-  if (!type_name || strcmp(type_name, "caps"))
+  if (!label || strcmp(label, "caps"))
     return PCMHD_PROBE_OK;
   s.event_parse_caps(event, &caps);
   if (!caps)

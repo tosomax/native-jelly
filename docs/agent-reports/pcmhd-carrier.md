@@ -126,7 +126,10 @@ caps carrier.
 La revisione non legge più `GstPadProbeInfo.data` o `GstEvent.type` a offset hard-coded. Usa:
 
 - `gst_pad_probe_info_get_event()`;
-- `gst_event_get_type()` + `gst_event_type_get_name()` (nessun valore enum numerico);
+- `gst_event_has_name()` per classificare gli eventi: `gst_event_get_type()` in GStreamer 1.x è la
+  funzione **GType** della classe, non l'accessor del tipo evento — passarla a
+  `gst_event_type_get_name()` produceva `unknown` anche per un CAPS reale. Nessun enum numerico o
+  offset di struct;
 - `g_object_set()` + `g_object_get()` per impostare e verificare `pcm-multi-ch` **sull'evento CAPS**;
   le macro `G_OBJECT_GET_CLASS`/`G_TYPE_INSTANCE_GET_CLASS` non sono simboli esportati e non vengono
   risolte;
@@ -208,9 +211,10 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - `symbols resolved through public GStreamer/GObject APIs`;
 - `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto) e
   `probe installed at <ms>`;
-- `EVENT session=N type=<nome> t=<ms>` per ogni evento che raggiunge la probe, fino a 64 righe per
-  sessione, poi una sola riga `EVENT session=N suppressed after 64 events`; i nomi vengono da
-  `gst_event_type_get_name()`, non da enum numerici;
+- `EVENT session=N type=<caps|stream-start|flush-start|flush-stop|segment|eos|other> t=<ms>` per
+  ogni evento che raggiunge la probe, fino a 64 righe per sessione, poi una sola riga
+  `EVENT session=N suppressed after 64 events`; la classificazione usa `gst_event_has_name()`, non
+  la funzione GType né enum numerici;
 - `probe removed after X ms` al disarmo, solo se una probe era installata;
 - `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
@@ -251,10 +255,10 @@ Il run `7515f47f` (`docs/evidence/pcmhd-caps-diag-tv-result.md`) ha mostrato la 
 (`session=2 audiosink found`), ma nessun evento CAPS entro 10 s. Per distinguere le ipotesi:
 
 - ogni evento che raggiunge la probe viene loggato come
-  `pcmhd-sink: EVENT session=N type=<nome> t=<ms>` con il nome pubblico restituito da
-  `gst_event_type_get_name()`. La sequenza è completa fino a 64 righe per sessione, poi una sola
-  riga di soppressione: non si perde il fatto che un evento sia arrivato dopo il cap, perché i
-  contatori continuano;
+  `pcmhd-sink: EVENT session=N type=<nome> t=<ms>`; il nome è scelto con `gst_event_has_name()`
+  (`caps`, `stream-start`, `flush-start`, `flush-stop`, `segment`, `eos`, altrimenti `other`). La
+  sequenza è completa fino a 64 righe per sessione, poi una sola riga di soppressione: non si perde
+  il fatto che un evento sia arrivato dopo il cap, perché i contatori continuano;
 - contatori atomici process-lifetime (`events`, `caps`, `start`, `flush`) sono letti da Rust con
   `pcmhd_event_counts()` e aggiunti al messaggio di rifiuto. `stream-start` e i due `flush-*` sono
   riconosciuti per nome, non per enum numerico;
@@ -357,3 +361,15 @@ Rust, i log `probe installed at` / `probe removed after X ms` e il trigger dev
 di rifiuto riporta ora anche i quattro contatori eventi. Nessuna modifica a caps, validazione
 192 kHz/8ch, arming, feed prima dell'handshake o semantica fail-closed. Toolchain assente anche in
 questa lane: compilazione C/Rust e harness C non eseguiti.
+
+### Aggiornamento alla revisione `dts-pcm-hasname-diag`
+
+Il run `0830f67b` (`docs/evidence/pcmhd-events-diag-tv-result.md`) ha mostrato due eventi arrivati
+8 ms dopo l'installazione ma classificati entrambi `unknown`: `gst_event_get_type()` in GStreamer
+1.x è la funzione GType, non l'accessor del tipo evento. La classificazione usa ora l'API pubblica
+ed **esportata** `gst_event_has_name()` (verificata con `readelf --dyn-syms` su libgstreamer-1.0):
+`caps`, `stream-start`, `flush-start`, `flush-stop`, `segment`, `eos`, altrimenti `other`. I simboli
+`event_get_type`/`event_type_get_name` e i numeri di evento dell'harness sono stati rimossi; il fake
+confronta solo il nome dell'evento. Set/get di `pcm-multi-ch`, contatori e riscrittura CAPS scattano
+esclusivamente per `caps`. Nessuna modifica a caps, validazione 192 kHz/8ch, timeout, gate armed o
+fail-closed. Toolchain assente: compilazione e harness C non eseguiti in questa lane.

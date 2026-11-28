@@ -39,8 +39,9 @@ struct GstCaps {
   GstStructure *structure;
 };
 
+/* Events are classified by name through gst_event_has_name(), never by a numeric type enum. */
 struct GstEvent {
-  int type;
+  const char *name;
   GstCaps *caps;
 };
 
@@ -70,11 +71,7 @@ static GstElement replacement_element;
 static GstStructure carrier_structure;
 static GstCaps carrier_caps;
 static GstEvent replacement_event;
-/* Arbitrary on purpose: the hook must ask gst_event_type_get_name(), not compare a donor enum. */
-#define FAKE_CAPS_EVENT_TYPE 777
-#define FAKE_STREAM_START_EVENT_TYPE 778
-#define FAKE_FLUSH_START_EVENT_TYPE 779
-#define FAKE_FLUSH_STOP_EVENT_TYPE 780
+/* Fake event names mirror the public GStreamer names the hook asks about. */
 static int armed;
 static uint64_t session;
 static int ready_calls;
@@ -185,20 +182,16 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
 }
 
 static GstEvent *fake_event_new_caps(GstCaps *caps) {
-  replacement_event.type = FAKE_CAPS_EVENT_TYPE;
+  replacement_event.name = "caps";
   replacement_event.caps = caps;
   return &replacement_event;
 }
 
 static void fake_event_parse_caps(GstEvent *event, GstCaps **caps) { *caps = event->caps; }
 static GstEvent *fake_probe_info_get_event(GstPadProbeInfo *info) { return ((FakeProbeInfo *)info)->event; }
-static int fake_event_get_type(const GstEvent *event) { return event->type; }
-static const char *fake_event_type_get_name(int type) {
-  if (type == FAKE_CAPS_EVENT_TYPE) return "caps";
-  if (type == FAKE_STREAM_START_EVENT_TYPE) return "stream-start";
-  if (type == FAKE_FLUSH_START_EVENT_TYPE) return "flush-start";
-  if (type == FAKE_FLUSH_STOP_EVENT_TYPE) return "flush-stop";
-  return "other";
+/* Public gst_event_has_name() ABI: a plain name compare, no struct offsets or GType function. */
+static int fake_event_has_name(const GstEvent *event, const char *name) {
+  return event && event->name && !strcmp(event->name, name);
 }
 static GstCaps *fake_caps_from_string(const char *caps) { assert(!strcmp(caps, PCMHD_CAPS)); return &carrier_caps; }
 static GstStructure *fake_caps_get_structure(const GstCaps *caps, unsigned int index) { return index == 0 ? caps->structure : 0; }
@@ -303,8 +296,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
-  SYM("gst_event_get_type", fake_event_get_type);
-  SYM("gst_event_type_get_name", fake_event_type_get_name);
+  SYM("gst_event_has_name", fake_event_has_name);
   SYM("gst_caps_from_string", fake_caps_from_string);
   SYM("gst_caps_get_structure", fake_caps_get_structure);
   SYM("gst_structure_get_name", fake_structure_get_name);
@@ -380,9 +372,9 @@ static int install_for_test(void) {
   return 0;
 }
 
-static int invoke_event_type(int type, GstStructure *st) {
+static int invoke_event_name(const char *name, GstStructure *st) {
   GstCaps caps = { st };
-  GstEvent event = { type, &caps };
+  GstEvent event = { name, &caps };
   FakeProbeInfo info = { &event };
   assert(probe_pad && probe_pad->callback);
   caps_in_progress = 1;
@@ -392,7 +384,7 @@ static int invoke_event_type(int type, GstStructure *st) {
 }
 
 static int invoke_caps(GstStructure *st) {
-  return invoke_event_type(FAKE_CAPS_EVENT_TYPE, st);
+  return invoke_event_name("caps", st);
 }
 
 static int count_needles(const char *blob, const char *needle) {
@@ -409,8 +401,8 @@ static void expect_caps(int expected, GstStructure *st, const char *what) {
   int got = invoke_caps(st);
   if (got != expected) {
     fprintf(stderr,
-            "CAPS case '%s': got=%d expected=%d armed=%d ready=%d refused=%d sends=%d event_type=%d\n",
-            what, got, expected, armed, ready_calls, refused_calls, send_calls, FAKE_CAPS_EVENT_TYPE);
+            "CAPS case '%s': got=%d expected=%d armed=%d ready=%d refused=%d sends=%d\n",
+            what, got, expected, armed, ready_calls, refused_calls, send_calls);
   }
   assert(got == expected);
 }
@@ -612,28 +604,35 @@ static void test_event_log_counts_and_probe_timing(void) {
   assert(strstr(hook_log_blob, "probe installed at"));
   nj_pcmhd_event_counts(&e0, &c0, &s0, &f0);
 
-  invoke_event_type(FAKE_STREAM_START_EVENT_TYPE, &carrier_structure);
-  invoke_event_type(FAKE_FLUSH_START_EVENT_TYPE, &carrier_structure);
-  invoke_event_type(FAKE_FLUSH_STOP_EVENT_TYPE, &carrier_structure);
+  invoke_event_name("stream-start", &carrier_structure);
+  invoke_event_name("flush-start", &carrier_structure);
+  invoke_event_name("flush-stop", &carrier_structure);
   GstStructure complete;
   base_caps(&complete, 1);
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
+  invoke_event_name("segment", &carrier_structure);
+  invoke_event_name("eos", &carrier_structure);
+  invoke_event_name("something-else", &carrier_structure);
 
   uint64_t e1, c1, s1, f1;
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
-  assert(e1 == e0 + 4 && c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
+  assert(e1 == e0 + 7 && c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
   assert(strstr(hook_log_blob, "EVENT session=1 type=caps"));
   assert(strstr(hook_log_blob, "EVENT session=1 type=stream-start"));
   assert(strstr(hook_log_blob, "EVENT session=1 type=flush-start"));
   assert(strstr(hook_log_blob, "EVENT session=1 type=flush-stop"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=segment"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=eos"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=other"));
+  assert(!strstr(hook_log_blob, "type=unknown")); /* the GType accessor bug */
 
   /* Bounded sequence: 64 type lines, then exactly one suppression line. */
   for (int i = 0; i < 70; i++)
-    invoke_event_type(FAKE_STREAM_START_EVENT_TYPE, &carrier_structure);
+    invoke_event_name("stream-start", &carrier_structure);
   assert(count_needles(hook_log_blob, "EVENT session=1 type=") == PCMHD_EVENT_LOG_CAP);
   assert(count_needles(hook_log_blob, "suppressed after 64 events") == 1);
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
-  assert(e1 == e0 + 74);
+  assert(e1 == e0 + 77);
 
   nj_pcmhd_disarm();
   assert(strstr(hook_log_blob, "probe removed after"));
