@@ -53,6 +53,10 @@ Il gate finale in `engine.rs` è calcolato una sola volta per start:
 pcmhd = dts_iec && pcmhd_firmware_ok && pcmhd_requested && sample_rate == 48_000
 ```
 
+Un terzo trigger dev, `<runtime>/nativejelly-pcmhd-timeout`, contiene i secondi di attesa
+dell'handshake CAPS (default 10, clamp 1..60). Non abilita nulla e non rimuove il rifiuto: cambia
+solo quanto a lungo il demuxer attende prima di dichiarare il fallimento.
+
 ### Load
 
 `audio: "PCM"`, `pcmInfo` S16LE / `8-channel` / interleaved / 192 kHz / 16 bit.
@@ -178,8 +182,11 @@ donor, non dimostra il comportamento del renderer.
 - `load: ... a="PCM" ...`;
 - `start_bufferfeed: PCM carrier armed ... waiting for accepted sink CAPS`;
 - `ff: PCM carrier ...`;
+- `waiting for sink CAPS timeout=Ns` all'ingresso dell'attesa, ed eventualmente
+  `sink CAPS wait timed out after Ns` allo scadere;
 - in caso di rifiuto: `PCM carrier refused — sink did not accept carrier CAPS;
-  hook_calls=N create_calls=M; no carrier bytes fed` e nessun feed carrier;
+  hook_calls=N create_calls=M; events=N caps=N start=N flush=N; no carrier bytes fed` e nessun feed
+  carrier;
 - dalla build diagnostica: righe `pcmhd-sink: HOOK make factory=… armed=… session=…` e
   `pcmhd-sink: HOOK create factory=… armed=… session=…`, una per factory/sessione.
 
@@ -199,7 +206,12 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 `/tmp/nativejelly-pcmhd-sink.log` (copia secondaria):
 
 - `symbols resolved through public GStreamer/GObject APIs`;
-- `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto);
+- `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto) e
+  `probe installed at <ms>`;
+- `EVENT session=N type=<nome> t=<ms>` per ogni evento che raggiunge la probe, fino a 64 righe per
+  sessione, poi una sola riga `EVENT session=N suppressed after 64 events`; i nomi vengono da
+  `gst_event_type_get_name()`, non da enum numerici;
+- `probe removed after X ms` al disarmo, solo se una probe era installata;
 - `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
   campi data;
@@ -214,8 +226,8 @@ correttamente. La conferma finale resta AVR + log device.
 La build aggiunge l'interpositore `gst_element_factory_create`, contatori atomici di ingresso
 (`hook_calls` = `make`, `create_calls` = `create`) letti da Rust tramite
 `pcmhd_factory_call_counts()`, e una riga `HOOK …` per ogni factory intercettato anche quando il
-modo è disarmato. Fail-closed, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout di 10 s e divieto di
-feed prima dell'handshake restano invariati.
+modo è disarmato. Fail-closed, `PCMHD_CAPS`, validazione 192 kHz/8ch e divieto di feed prima
+dell'handshake restano invariati; il timeout resta 10 s di default (vedi trigger sotto).
 
 Come leggere il run successivo (ipotesi H1–H4 di
 `docs/agent-reports/pcmhd-sink-callsite-analysis-2026-11-28.md`):
@@ -232,6 +244,31 @@ Come leggere il run successivo (ipotesi H1–H4 di
 I contatori sono process-lifetime e non vengono azzerati dal disarmo: sono l'ultima prova che resta
 anche se tutti i file di log mancassero. Una riga `HOOK` per factory name e sessione evita lo spam
 senza nascondere una chiamata `audiosink` successiva a una chiamata `identity`.
+
+### Diagnostica eventi/timeout (revisione `dts-pcm-events-diag`)
+
+Il run `7515f47f` (`docs/evidence/pcmhd-caps-diag-tv-result.md`) ha mostrato la probe installata
+(`session=2 audiosink found`), ma nessun evento CAPS entro 10 s. Per distinguere le ipotesi:
+
+- ogni evento che raggiunge la probe viene loggato come
+  `pcmhd-sink: EVENT session=N type=<nome> t=<ms>` con il nome pubblico restituito da
+  `gst_event_type_get_name()`. La sequenza è completa fino a 64 righe per sessione, poi una sola
+  riga di soppressione: non si perde il fatto che un evento sia arrivato dopo il cap, perché i
+  contatori continuano;
+- contatori atomici process-lifetime (`events`, `caps`, `start`, `flush`) sono letti da Rust con
+  `pcmhd_event_counts()` e aggiunti al messaggio di rifiuto. `stream-start` e i due `flush-*` sono
+  riconosciuti per nome, non per enum numerico;
+- l'installazione e la rimozione della probe sono loggate con tempo monotono: `probe installed at`
+  e `probe removed after X ms` (solo se una probe era presente). Una rimozione prima di qualsiasi
+  `EVENT … type=caps` distingue l'ipotesi 3 del report (disarm prematuro) dalle altre;
+- il trigger dev `nativejelly-pcmhd-timeout` contiene i secondi di attesa (default 10, clamp 1..60;
+  contenuto vuoto o non numerico → 10). Viene letto una volta per processo. `pcmhd_wait_ready()`
+  scrive `waiting for sink CAPS timeout=Ns` e, solo se l'attesa scade davvero (non su un rifiuto C
+  immediato), `sink CAPS wait timed out after Ns`.
+
+Nessuna di queste modifiche tocca caps, proprietà, arming, timeout di default o il divieto di feed
+prima di `PCMHD_SINK_READY`: un timeout più lungo può solo ritardare il rifiuto fail-closed, non
+rimuoverlo.
 
 ---
 
@@ -310,3 +347,13 @@ Nota API: `gst_pad_get_parent` è pubblica ma è una macro in GStreamer 1.x
 (`gst_object_get_parent(GST_OBJECT_CAST(pad))`), non un simbolo `.dynsym`; il codice tenta il nome
 richiesto e ripiega su `gst_object_get_parent`, verificato esportato dalla libgstreamer dell'host.
 L'harness esercita entrambi i casi. Nessuna build/toolchain disponibile in questa lane.
+
+### Aggiornamento alla revisione `dts-pcm-events-diag`
+
+Aggiunti il log di ogni evento della probe (sequenza fino a 64 righe per sessione + riga di
+soppressione), i contatori `events/caps/start/flush` con accessore C e `pcmhd_event_counts()` in
+Rust, i log `probe installed at` / `probe removed after X ms` e il trigger dev
+`nativejelly-pcmhd-timeout` (1..60 s, default 10) con i due messaggi di attesa/scadenza. Il messaggio
+di rifiuto riporta ora anche i quattro contatori eventi. Nessuna modifica a caps, validazione
+192 kHz/8ch, arming, feed prima dell'handshake o semantica fail-closed. Toolchain assente anche in
+questa lane: compilazione C/Rust e harness C non eseguiti.

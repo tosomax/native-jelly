@@ -72,6 +72,9 @@ static GstCaps carrier_caps;
 static GstEvent replacement_event;
 /* Arbitrary on purpose: the hook must ask gst_event_type_get_name(), not compare a donor enum. */
 #define FAKE_CAPS_EVENT_TYPE 777
+#define FAKE_STREAM_START_EVENT_TYPE 778
+#define FAKE_FLUSH_START_EVENT_TYPE 779
+#define FAKE_FLUSH_STOP_EVENT_TYPE 780
 static int armed;
 static uint64_t session;
 static int ready_calls;
@@ -190,7 +193,13 @@ static GstEvent *fake_event_new_caps(GstCaps *caps) {
 static void fake_event_parse_caps(GstEvent *event, GstCaps **caps) { *caps = event->caps; }
 static GstEvent *fake_probe_info_get_event(GstPadProbeInfo *info) { return ((FakeProbeInfo *)info)->event; }
 static int fake_event_get_type(const GstEvent *event) { return event->type; }
-static const char *fake_event_type_get_name(int type) { return type == FAKE_CAPS_EVENT_TYPE ? "caps" : "other"; }
+static const char *fake_event_type_get_name(int type) {
+  if (type == FAKE_CAPS_EVENT_TYPE) return "caps";
+  if (type == FAKE_STREAM_START_EVENT_TYPE) return "stream-start";
+  if (type == FAKE_FLUSH_START_EVENT_TYPE) return "flush-start";
+  if (type == FAKE_FLUSH_STOP_EVENT_TYPE) return "flush-stop";
+  return "other";
+}
 static GstCaps *fake_caps_from_string(const char *caps) { assert(!strcmp(caps, PCMHD_CAPS)); return &carrier_caps; }
 static GstStructure *fake_caps_get_structure(const GstCaps *caps, unsigned int index) { return index == 0 ? caps->structure : 0; }
 static const char *fake_structure_get_name(const GstStructure *st) { return st->name; }
@@ -371,15 +380,29 @@ static int install_for_test(void) {
   return 0;
 }
 
-static int invoke_caps(GstStructure *st) {
+static int invoke_event_type(int type, GstStructure *st) {
   GstCaps caps = { st };
-  GstEvent event = { FAKE_CAPS_EVENT_TYPE, &caps };
+  GstEvent event = { type, &caps };
   FakeProbeInfo info = { &event };
   assert(probe_pad && probe_pad->callback);
   caps_in_progress = 1;
   int got = probe_pad->callback(probe_pad, &info, probe_pad->user);
   caps_in_progress = 0;
   return got;
+}
+
+static int invoke_caps(GstStructure *st) {
+  return invoke_event_type(FAKE_CAPS_EVENT_TYPE, st);
+}
+
+static int count_needles(const char *blob, const char *needle) {
+  int n = 0;
+  const char *p = blob;
+  while ((p = strstr(p, needle)) != NULL) {
+    n++;
+    p += strlen(needle);
+  }
+  return n;
 }
 
 static void expect_caps(int expected, GstStructure *st, const char *what) {
@@ -580,6 +603,46 @@ static void test_missing_property_and_unexpected_caps_refuse_feed(void) {
   nj_pcmhd_disarm();
 }
 
+static void test_event_log_counts_and_probe_timing(void) {
+  uint64_t e0, c0, s0, f0;
+  reset();
+  property_ready_on_caps = 1;
+  armed = 1;
+  assert(gst_element_factory_make("audiosink", 0));
+  assert(strstr(hook_log_blob, "probe installed at"));
+  nj_pcmhd_event_counts(&e0, &c0, &s0, &f0);
+
+  invoke_event_type(FAKE_STREAM_START_EVENT_TYPE, &carrier_structure);
+  invoke_event_type(FAKE_FLUSH_START_EVENT_TYPE, &carrier_structure);
+  invoke_event_type(FAKE_FLUSH_STOP_EVENT_TYPE, &carrier_structure);
+  GstStructure complete;
+  base_caps(&complete, 1);
+  expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
+
+  uint64_t e1, c1, s1, f1;
+  nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
+  assert(e1 == e0 + 4 && c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
+  assert(strstr(hook_log_blob, "EVENT session=1 type=caps"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=stream-start"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=flush-start"));
+  assert(strstr(hook_log_blob, "EVENT session=1 type=flush-stop"));
+
+  /* Bounded sequence: 64 type lines, then exactly one suppression line. */
+  for (int i = 0; i < 70; i++)
+    invoke_event_type(FAKE_STREAM_START_EVENT_TYPE, &carrier_structure);
+  assert(count_needles(hook_log_blob, "EVENT session=1 type=") == PCMHD_EVENT_LOG_CAP);
+  assert(count_needles(hook_log_blob, "suppressed after 64 events") == 1);
+  nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
+  assert(e1 == e0 + 74);
+
+  nj_pcmhd_disarm();
+  assert(strstr(hook_log_blob, "probe removed after"));
+  hook_log_blob[0] = 0;
+  hook_log_calls = 0;
+  nj_pcmhd_disarm();
+  assert(!strstr(hook_log_blob, "probe removed after"));
+}
+
 static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
   /* fallback=1 models GStreamer 1.x: only gst_object_get_parent is exported, the public
    * gst_pad_get_parent is a macro. Both paths must reach the same CAPS-time handshake. */
@@ -614,6 +677,7 @@ int main(void) {
   test_rejected_replacement_preserves_original_and_refuses_feed();
   test_missing_property_and_unexpected_caps_refuse_feed();
   test_multi_ch_is_set_on_caps_not_at_creation();
+  test_event_log_counts_and_probe_timing();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

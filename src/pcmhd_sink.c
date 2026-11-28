@@ -137,6 +137,9 @@ static struct syms s;
 static pthread_mutex_t pcmhd_lock = PTHREAD_MUTEX_INITIALIZER;
 static GstPad *probe_pad;
 static unsigned long probe_id;
+/* Installation timestamp/session for the disarm line: distinguishes "removed before CAPS". */
+static uint64_t probe_installed_ms;
+static uint64_t probe_session;
 static __thread int in_carrier;
 /* Real gst_element_factory_make may implement itself by calling gst_element_factory_create. Such a
  * nested create is an implementation detail of MAKE, not a libpf callsite: it must be forwarded
@@ -157,6 +160,63 @@ uint64_t nj_pcmhd_make_calls(void) {
 
 uint64_t nj_pcmhd_create_calls(void) {
   return atomic_load_explicit(&create_calls_total, memory_order_relaxed);
+}
+
+/* Process-lifetime probe-event counts. The Rust refusal line reads them through this one accessor
+ * so it can say what actually reached the probe even when no log file survived. */
+static _Atomic uint64_t events_total;
+static _Atomic uint64_t events_caps;
+static _Atomic uint64_t events_stream_start;
+static _Atomic uint64_t events_flush;
+
+void nj_pcmhd_event_counts(uint64_t *events, uint64_t *caps,
+                           uint64_t *start, uint64_t *flush) {
+  if (events) *events = atomic_load_explicit(&events_total, memory_order_relaxed);
+  if (caps) *caps = atomic_load_explicit(&events_caps, memory_order_relaxed);
+  if (start) *start = atomic_load_explicit(&events_stream_start, memory_order_relaxed);
+  if (flush) *flush = atomic_load_explicit(&events_flush, memory_order_relaxed);
+}
+
+/* Full event sequence up to the cap, then ONE suppression line. Per session, under pcmhd_lock. */
+#define PCMHD_EVENT_LOG_CAP 64
+static uint64_t event_log_session;
+static unsigned event_log_lines;
+static int event_log_suppressed;
+
+static uint64_t monotonic_ms(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+/* pcmhd_lock must be held. type_name comes from the public gst_event_type_get_name(), never a
+ * donor enum. Every event reaching the probe is counted first; only the lines are bounded. */
+static void log_probe_event_locked(uint64_t session, const char *type_name) {
+  atomic_fetch_add_explicit(&events_total, 1, memory_order_relaxed);
+  if (!strcmp(type_name, "caps"))
+    atomic_fetch_add_explicit(&events_caps, 1, memory_order_relaxed);
+  else if (!strcmp(type_name, "stream-start"))
+    atomic_fetch_add_explicit(&events_stream_start, 1, memory_order_relaxed);
+  else if (!strcmp(type_name, "flush-start") || !strcmp(type_name, "flush-stop"))
+    atomic_fetch_add_explicit(&events_flush, 1, memory_order_relaxed);
+
+  if (event_log_session != session) {
+    event_log_session = session;
+    event_log_lines = 0;
+    event_log_suppressed = 0;
+  }
+  if (event_log_lines >= PCMHD_EVENT_LOG_CAP) {
+    if (!event_log_suppressed) {
+      event_log_suppressed = 1;
+      sink_log("EVENT session=%llu suppressed after %u events",
+               (unsigned long long)session, PCMHD_EVENT_LOG_CAP);
+    }
+    return;
+  }
+  event_log_lines++;
+  sink_log("EVENT session=%llu type=%s t=%llums",
+           (unsigned long long)session, type_name,
+           (unsigned long long)monotonic_ms());
 }
 
 /* One HOOK line per (wrapper, factory, session); bounded so a library that creates a different
@@ -256,6 +316,9 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&told_rewrite, 0, memory_order_relaxed);
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
+  event_log_session = 0;
+  event_log_lines = 0;
+  event_log_suppressed = 0;
 }
 
 static void refuse_carrier(uint64_t session, const char *why) {
@@ -476,16 +539,25 @@ static int verify_multi_ch_on_caps_locked(GstPad *pad, uint64_t session) {
 
 static int on_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
-  GstEvent *event;
+  GstEvent *event = 0;
   GstCaps *caps = 0;
   int state;
-  if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !info || in_carrier)
+  const char *type_name = 0;
+  /* Log EVERY event reaching the probe — including while disarmed and the nested carrier CAPS —
+   * before any arming check. This is the evidence for "no CAPS within the timeout" versus
+   * "probe removed before CAPS" that the 2026-11-28 TV run could not distinguish. */
+  if (info && s.probe_info_get_event && s.event_get_type && s.event_type_get_name) {
+    event = s.probe_info_get_event((GstPadProbeInfo *)info);
+    if (event)
+      type_name = s.event_type_get_name(s.event_get_type(event));
+    if (type_name) {
+      pthread_mutex_lock(&pcmhd_lock);
+      log_probe_event_locked(session, type_name);
+      pthread_mutex_unlock(&pcmhd_lock);
+    }
+  }
+  if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event || in_carrier)
     return PCMHD_PROBE_OK;
-  /* Public accessors replace the donor-specific info+8 and event+36 reads. */
-  event = s.probe_info_get_event((GstPadProbeInfo *)info);
-  if (!event)
-    return PCMHD_PROBE_OK;
-  const char *type_name = s.event_type_get_name(s.event_get_type(event));
   if (!type_name || strcmp(type_name, "caps"))
     return PCMHD_PROBE_OK;
   s.event_parse_caps(event, &caps);
@@ -572,8 +644,12 @@ static void install_locked(GstElement *sink, uint64_t session) {
   }
   /* pcm-multi-ch is deliberately NOT touched here: on this firmware the LG renderer is not open
    * yet, so the set/get round trip would fail. It is verified on the CAPS event in on_event(). */
+  probe_installed_ms = monotonic_ms();
+  probe_session = session;
   sink_log("session=%llu audiosink found: probe %lu on sink pad",
            (unsigned long long)session, probe_id);
+  sink_log("session=%llu probe installed at %llums",
+           (unsigned long long)session, (unsigned long long)probe_installed_ms);
 }
 
 /* Called by Rust whenever a playback starts or stops. Removes the hook and drops the pad reference
@@ -581,10 +657,14 @@ static void install_locked(GstElement *sink, uint64_t session) {
 void nj_pcmhd_disarm(void) {
   pthread_mutex_lock(&pcmhd_lock);
   if (probe_pad) {
+    uint64_t removed_ms = monotonic_ms();
+    uint64_t held_ms = removed_ms > probe_installed_ms ? removed_ms - probe_installed_ms : 0;
     s.remove_probe(probe_pad, probe_id);
     s.object_unref(probe_pad);
     probe_pad = 0;
     probe_id = 0;
+    sink_log("session=%llu probe removed after %llu ms",
+             (unsigned long long)probe_session, (unsigned long long)held_ms);
   }
   reset_counters_locked();
   /* A new generation gets fresh HOOK lines and releases cached GStreamer names. */

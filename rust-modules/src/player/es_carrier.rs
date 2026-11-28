@@ -87,6 +87,12 @@ extern "C" {
     fn nj_pcmhd_disarm();
     fn nj_pcmhd_make_calls() -> u64;
     fn nj_pcmhd_create_calls() -> u64;
+    fn nj_pcmhd_event_counts(
+        events: *mut u64,
+        caps: *mut u64,
+        start: *mut u64,
+        flush: *mut u64,
+    );
 }
 
 /// C -> Rust diagnostic sink. `src/pcmhd_sink.c` writes here FIRST: the event log is the channel
@@ -125,6 +131,33 @@ pub(crate) fn pcmhd_factory_call_counts() -> (u64, u64) {
     )))]
     {
         (0, 0)
+    }
+}
+
+/// Events that reached the C probe in this process: total, caps, stream-start, flush. Zero on host
+/// builds, where the C hook is not linked. Read for the diagnostic refusal line, never for a gate.
+pub(crate) fn pcmhd_event_counts() -> (u64, u64, u64, u64) {
+    #[cfg(all(
+        feature = "devtriggers",
+        not(any(test, feature = "hostsim")),
+        target_arch = "arm",
+        target_os = "linux"
+    ))]
+    {
+        let (mut events, mut caps, mut start, mut flush) = (0u64, 0u64, 0u64, 0u64);
+        unsafe {
+            nj_pcmhd_event_counts(&mut events, &mut caps, &mut start, &mut flush);
+        }
+        (events, caps, start, flush)
+    }
+    #[cfg(not(all(
+        feature = "devtriggers",
+        not(any(test, feature = "hostsim")),
+        target_arch = "arm",
+        target_os = "linux"
+    )))]
+    {
+        (0, 0, 0, 0)
     }
 }
 
@@ -247,6 +280,32 @@ pub(crate) fn pcmhd_requested() -> bool {
     nj_base::devtrig::flag("pcmhd")
 }
 
+/// Pure parse of the `nativejelly-pcmhd-timeout` payload: seconds, clamped to 1..=60, default 10.
+/// A missing, empty or malformed trigger keeps the shipping timeout — the trigger can only extend
+/// or shorten the diagnostic wait, never disable the fail-closed refusal.
+#[cfg(any(feature = "devtriggers", test))]
+fn pcmhd_timeout_from(raw: Option<String>) -> u64 {
+    raw.and_then(|s| s.parse::<u64>().ok())
+        .map(|secs| secs.clamp(1, 60))
+        .unwrap_or(10)
+}
+
+/// Handshake timeout in seconds. Read once per process so a mid-flight trigger edit cannot change
+/// a wait already in progress. The literal is confined to the devtriggers branch.
+pub(crate) fn pcmhd_timeout_secs() -> u64 {
+    static TIMEOUT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        #[cfg(feature = "devtriggers")]
+        {
+            pcmhd_timeout_from(nj_base::devtrig::read("pcmhd-timeout"))
+        }
+        #[cfg(not(feature = "devtriggers"))]
+        {
+            10
+        }
+    })
+}
+
 /// Is the webOS 25 PCM carrier on for the playback being started?
 pub(crate) fn pcmhd() -> bool {
     PCMHD.load(Ordering::Acquire)
@@ -279,7 +338,14 @@ pub(crate) fn set_pcmhd(on: bool) {
 /// Wait for the C probe to accept carrier CAPS before the demuxer writes its first chunk. A
 /// missing interposition, a rejected CAPS event, or a sink that never negotiates all fail closed.
 pub(crate) fn pcmhd_wait_ready() -> bool {
-    pcmhd_wait_ready_for(std::time::Duration::from_secs(10))
+    let secs = pcmhd_timeout_secs();
+    crate::player::log(&format!("waiting for sink CAPS timeout={secs}s"));
+    let started = std::time::Instant::now();
+    let ready = pcmhd_wait_ready_for(std::time::Duration::from_secs(secs));
+    if !ready && started.elapsed() >= std::time::Duration::from_secs(secs) {
+        crate::player::log(&format!("sink CAPS wait timed out after {secs}s"));
+    }
+    ready
 }
 
 fn pcmhd_wait_ready_for(timeout: std::time::Duration) -> bool {
@@ -1128,6 +1194,21 @@ mod tests {
     fn webos_25_is_always_admitted() {
         assert!(super::pcmhd_firmware_allowed(25, false));
         assert!(super::pcmhd_firmware_allowed(25, true));
+    }
+
+    /// The diagnostic timeout can only move inside 1..=60 s; absent, empty or malformed content
+    /// keeps the shipping 10 s. It never disables the fail-closed refusal.
+    #[test]
+    fn pcmhd_timeout_trigger_is_clamped_and_defaults_safely() {
+        assert_eq!(super::pcmhd_timeout_from(None), 10);
+        assert_eq!(super::pcmhd_timeout_from(Some(String::new())), 10);
+        assert_eq!(super::pcmhd_timeout_from(Some("nonsense".into())), 10);
+        assert_eq!(super::pcmhd_timeout_from(Some("0".into())), 1);
+        assert_eq!(super::pcmhd_timeout_from(Some("3".into())), 3);
+        assert_eq!(super::pcmhd_timeout_from(Some("10".into())), 10);
+        assert_eq!(super::pcmhd_timeout_from(Some("60".into())), 60);
+        assert_eq!(super::pcmhd_timeout_from(Some("600".into())), 60);
+        assert_eq!(super::pcmhd_event_counts(), (0, 0, 0, 0));
     }
 
     /// One chunk is exactly 32 ms of 192 kHz / 8 ch / 16-bit audio, which is what the Load

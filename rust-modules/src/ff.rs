@@ -9565,8 +9565,10 @@ pub(crate) fn demux(
                     if !crate::player::es_carrier::pcmhd_wait_ready() {
                         let (hook_calls, create_calls) =
                             crate::player::es_carrier::pcmhd_factory_call_counts();
+                        let (events, caps, start, flush) =
+                            crate::player::es_carrier::pcmhd_event_counts();
                         crate::player::log(&format!(
-                            "ff: PCM carrier refused — sink did not accept carrier CAPS; hook_calls={hook_calls} create_calls={create_calls}; no carrier bytes fed"
+                            "ff: PCM carrier refused — sink did not accept carrier CAPS; hook_calls={hook_calls} create_calls={create_calls}; events={events} caps={caps} start={start} flush={flush}; no carrier bytes fed"
                         ));
                         crate::player::es_carrier::set_pcmhd(false);
                         SHARED.native_audio_header_refused.store(true, Ordering::Release);

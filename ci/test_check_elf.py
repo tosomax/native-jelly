@@ -319,7 +319,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertNotIn("g_type_instance_get_class", fakes)
         self.assertIn("g_object_get", resolved)
         self.assertIn("replacement_event.type = FAKE_CAPS_EVENT_TYPE", harness)
-        self.assertIn("GstEvent event = { FAKE_CAPS_EVENT_TYPE, &caps }", harness)
+        self.assertIn("GstEvent event = { type, &caps }", harness)
         self.assertIn("CAPS case '%s': got=%d expected=%d", harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
@@ -386,6 +386,34 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("make_calls_create", harness)
         self.assertIn("add_probe_calls", harness)
         self.assertIn('assert(!strstr(hook_log_blob, "HOOK create"));', harness)
+
+    def test_probe_events_are_logged_bounded_and_counted(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
+        feed = (ROOT / "rust-modules/src/ff.rs").read_text()
+        self.assertIn("#define PCMHD_EVENT_LOG_CAP 64", hook)
+        self.assertIn('EVENT session=%llu type=%s t=%llums', hook)
+        self.assertIn('EVENT session=%llu suppressed after %u events', hook)
+        self.assertIn("log_probe_event_locked(session, type_name)", hook)
+        self.assertIn('"stream-start"', hook)
+        self.assertIn('"flush-start"', hook)
+        self.assertIn('"flush-stop"', hook)
+        self.assertIn("void nj_pcmhd_event_counts(uint64_t *events, uint64_t *caps,", hook)
+        self.assertIn("probe installed at %llums", hook)
+        self.assertIn("probe removed after %llu ms", hook)
+        self.assertIn("pub(crate) fn pcmhd_event_counts", carrier)
+        self.assertIn("events={events} caps={caps} start={start} flush={flush}", feed)
+        self.assertIn("FAKE_STREAM_START_EVENT_TYPE", harness)
+        self.assertIn("test_event_log_counts_and_probe_timing", harness)
+
+    def test_timeout_trigger_is_clamped_and_logged(self):
+        carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
+        self.assertIn('nj_base::devtrig::read("pcmhd-timeout")', carrier)
+        self.assertIn("fn pcmhd_timeout_from(raw: Option<String>) -> u64", carrier)
+        self.assertIn("secs.clamp(1, 60)", carrier)
+        self.assertIn('waiting for sink CAPS timeout={secs}s', carrier)
+        self.assertIn('sink CAPS wait timed out after {secs}s', carrier)
 
     def test_c_sources_do_not_redefine_makefile_compiler_macros(self):
         make_lines = [line for line in (ROOT / "Makefile").read_text().splitlines()

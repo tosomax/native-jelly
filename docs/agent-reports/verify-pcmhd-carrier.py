@@ -201,6 +201,32 @@ check('refusal line reports hook_calls and create_calls',
       'hook_calls={hook_calls} create_calls={create_calls}' in feed
       and 'pcmhd_factory_call_counts()' in feed)
 
+# CAPS-diagnostic follow-up: every probe event is logged (bounded) and counted, and the handshake
+# timeout is a clamped dev trigger. None of this relaxes the fail-closed handshake.
+check('probe logs every event type with a bounded per-session cap',
+      '#define PCMHD_EVENT_LOG_CAP 64' in hook
+      and 'EVENT session=%llu type=%s t=%llums' in hook
+      and 'EVENT session=%llu suppressed after %u events' in hook
+      and 'log_probe_event_locked(session, type_name)' in hook)
+check('probe counts total/caps/stream-start/flush events',
+      'static _Atomic uint64_t events_total' in hook
+      and 'static _Atomic uint64_t events_caps' in hook
+      and 'static _Atomic uint64_t events_stream_start' in hook
+      and 'static _Atomic uint64_t events_flush' in hook
+      and 'void nj_pcmhd_event_counts(' in hook)
+check('Rust reads event counts and reports them on refusal',
+      'pub(crate) fn pcmhd_event_counts' in carrier
+      and 'pcmhd_event_counts()' in feed
+      and 'events={events} caps={caps} start={start} flush={flush}' in feed)
+check('probe install/removal timing is logged',
+      'probe installed at %llums' in hook and 'probe removed after %llu ms' in hook)
+check('pcmhd-timeout trigger is clamped 1..60 with a 10 s default',
+      'nj_base::devtrig::read("pcmhd-timeout")' in carrier
+      and 'fn pcmhd_timeout_from(raw: Option<String>) -> u64' in carrier
+      and 'secs.clamp(1, 60)' in carrier
+      and 'waiting for sink CAPS timeout={secs}s' in carrier
+      and 'sink CAPS wait timed out after {secs}s' in carrier)
+
 check('Makefile exports both factory hooks only with devtriggers',
       'PCMHD_HOOK ?=' in makefile
       and '$(if $(filter 1,$(PCMHD_HOOK)),-Wl,--export-dynamic-symbol=gst_element_factory_make)' not in makefile
