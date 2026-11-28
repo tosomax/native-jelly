@@ -112,7 +112,6 @@ static GstEvent *last_sent;
 static char last_caps_string[512];
 /* audioresample src-pad rewrite fixtures. */
 static GstElement resample_element;
-static GstElementFactory resample_factory = { { 0, "audioresample" } };
 static int push_result;
 static int push_calls;
 static GstEvent *last_pushed_event;
@@ -135,6 +134,7 @@ void nj_pcmhd_sink_ready(uint64_t seen) { if (seen == session) ready_calls++; }
 void nj_pcmhd_sink_refused(uint64_t seen) { if (seen == session) { refused_calls++; armed = 0; } }
 
 struct GstElementFactory { struct FakeNamedObject named; };
+static GstElementFactory resample_factory = { { 0, "audioresample" } };
 static GstElementFactory audiosink_factory = { { 0, "audiosink" } };
 static GstElementFactory identity_factory = { { 0, "identity" } };
 static int fake_create_count;
