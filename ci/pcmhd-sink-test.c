@@ -76,6 +76,8 @@ struct GstElement {
   const char *name; /* FakeNamedObject prefix: gst_object_get_name() on the pad's parent */
   int property;
   int has_property;
+  GstCaps *caps_prop;   /* appsrc "caps" property: the last boxed caps set by the hook */
+  int caps_sets;
   GstPad pad;
 };
 
@@ -325,17 +327,26 @@ static void fake_object_unref(void *object) {
   o->refs--;
 }
 static void fake_g_object_set(void *object, const char *property, ...) {
-  GstElement *sink = object;
+  GstElement *element = object;
   va_list args;
-  assert(!strcmp(property, "pcm-multi-ch"));
   va_start(args, property);
+  if (!strcmp(property, "caps")) {
+    GstCaps *caps = va_arg(args, GstCaps *);
+    (void)va_arg(args, int); /* documented varargs terminator */
+    va_end(args);
+    assert(element && caps);
+    element->caps_prop = caps;
+    element->caps_sets++;
+    return;
+  }
+  assert(!strcmp(property, "pcm-multi-ch"));
   int value = va_arg(args, int);
   (void)va_arg(args, int); /* documented varargs terminator */
   va_end(args);
   if (property_ready_on_caps && !caps_in_progress)
     return; /* renderer not open yet: the setter would silently fail */
-  if (sink->has_property)
-    sink->property = value;
+  if (element->has_property)
+    element->property = value;
 }
 static void fake_g_object_get(void *object, const char *property, ...) {
   GstElement *sink = object;
@@ -882,16 +893,18 @@ static void test_structure_name_classification_and_log(void) {
 static void test_appsrc_caps_rewrite(void) {
   GstStructure st;
 
-  /* 44100/8ch S16LE interleaved: the replacement goes to the downstream PEER with send_event,
-   * the original is DROPPED (else it would overtake our event) and the peer reference is released. */
+  /* 44100/8ch S16LE interleaved: the replacement is set as the appsrc "caps" property AND sent to
+   * the downstream PEER; the original is never dropped (libpf's own probe must still see it). */
   reset();
   install_appsrc_for_test();
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent);
   assert(last_sent->caps == &appsrc_replacement_caps);
   assert(last_sent->caps->structure->rate == 192000);
+  /* The appsrc "caps" property is set too: that is the push that reaches the sink today. */
+  assert(appsrc_element.caps_sets == 1 && appsrc_element.caps_prop == &appsrc_replacement_caps);
   assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
   assert(strstr(last_caps_string, "rate=(int)192000"));
   assert(strstr(last_caps_string, "channels=(int)8"));
@@ -900,7 +913,7 @@ static void test_appsrc_caps_rewrite(void) {
   assert(ready_calls == 0 && refused_calls == 0); /* no sink handshake/feed change */
 
   /* A second CAPS still injects to the peer but the diagnostic line is once per session. */
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
   assert(count_needles(hook_log_blob, "appsrc caps via peer") == 1);
   nj_pcmhd_disarm();
@@ -959,7 +972,7 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.channel_mask = 0;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(send_calls == 1 && !strstr(last_caps_string, "channel-mask"));
   nj_pcmhd_disarm();
 
@@ -1002,10 +1015,10 @@ static void test_two_appsrc_probes_are_kept(void) {
   /* Both probes still inject a 192k CAPS to the downstream peer, never to their own pad. */
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(last_send_pad == &audio_queue_pad && last_sent->caps->structure->rate == 192000);
   assert(invoke_src_event(src_probes[find_src_probe(&appsrc_video_element.pad)].pad,
-                          "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+                          "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(last_send_pad == &audio_queue_pad && audio_queue_pad.named.refs == 0);
 
   /* A fifth distinct appsrc cannot displace the four installed probes. */

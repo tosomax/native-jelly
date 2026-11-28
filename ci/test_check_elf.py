@@ -527,15 +527,15 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("appsrc %s found: probe %lu on src pad", hook)
         self.assertIn("s.object_get_name ? s.object_get_name(element) : 0", hook)
         self.assertIn("unsigned removed = src_probes_count;", hook)
-        # The verified route is peer injection with gst_pad_send_event(): no push on our pad, a
-        # DROP of the original on success (else it would overtake our event), and the peer
-        # reference is released. libpf's dropping probe on the src pad is bypassed.
+        # The verified route is peer injection plus the appsrc "caps" property: no push on our
+        # pad, no DROP (libpf must still see the event), and the peer reference is released.
         start = hook.index("static int on_src_event(")
         end = hook.index("/* pcmhd_lock must be held. Each appsrc", start)
         body = hook[start:end]
         self.assertNotIn("push_event", body)
-        # Drop only on success: a failed injection must preserve the original (fail-open).
-        self.assertIn("return ok ? PCMHD_PROBE_DROP : PCMHD_PROBE_OK;", body)
+        # Never DROP (libpf's own probe must still see the event) and always return OK.
+        self.assertIn("return PCMHD_PROBE_OK;", body)
+        self.assertNotIn("PCMHD_PROBE_DROP", body)
         self.assertIn("if (in_src_rewrite)", body)
         self.assertIn("in_src_rewrite = 1;", body)
         self.assertIn("in_src_rewrite = 0;", body)
@@ -563,7 +563,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("install_appsrc_for_test", harness)
         self.assertIn("invoke_src_event", harness)
         self.assertIn("last_caps_string", harness)
-        self.assertIn('assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP)', harness)
+        self.assertIn('assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK)', harness)
+        self.assertIn('assert(appsrc_element.caps_sets == 1 && appsrc_element.caps_prop == &appsrc_replacement_caps);', harness)
         self.assertIn('assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0)', harness)
         self.assertIn('assert(send_calls == 0 && get_peer_calls == 0)', harness)
         self.assertIn('strstr(hook_log_blob, "appsrc peer unavailable; original preserved")', harness)
