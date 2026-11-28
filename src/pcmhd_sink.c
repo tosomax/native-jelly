@@ -596,7 +596,7 @@ static int verify_multi_ch_on_caps_locked(GstPad *pad, uint64_t session) {
   if (atomic_fetch_add_explicit(&told_parent, 1, memory_order_relaxed) == 0) {
     /* gst-inspect: audiosink is GstLgAudioRender (a GstBaseSink leaf), so the pad's parent IS the
      * element holding pcm-multi-ch. One line per installation confirms the probe is on the renderer. */
-    char *parent_name = s.object_get_name(sink);
+    char *parent_name = s.object_get_name ? s.object_get_name(sink) : 0; /* optional symbol: never call it blind */
     sink_log("session=%llu caps parent=%s", (unsigned long long)session,
              parent_name ? parent_name : "?");
     free_name_locked(parent_name);
