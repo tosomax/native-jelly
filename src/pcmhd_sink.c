@@ -739,6 +739,11 @@ static int on_src_event(GstPad *pad, void *info, void *user) {
   GstStructure *st = s.caps_get_structure(caps, 0);
   if (!st)
     return PCMHD_PROBE_OK;
+  /* Only the audio caps: a video caps carrying a coincidental format/layout pair must be left
+   * alone, and the fake harness asserts exactly that. */
+  const char *st_name = s.structure_get_name(st);
+  if (!st_name || strcmp(st_name, "audio/x-raw"))
+    return PCMHD_PROBE_OK;
   const char *format = s.structure_get_string(st, "format");
   const char *layout = s.structure_get_string(st, "layout");
   int rate = 0, channels = 0;

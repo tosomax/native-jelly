@@ -537,6 +537,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("in_src_rewrite = 0;", body)
         self.assertIn("return PCMHD_PROBE_DROP;", body)
         self.assertIn('s.event_has_name(event, "GstEventCaps")', body)
+        self.assertIn('strcmp(st_name, "audio/x-raw")', body)
         self.assertIn('strcmp(format, "S16LE")', body)
         self.assertIn('strcmp(layout, "interleaved")', body)
         self.assertIn("channels != 8", body)
