@@ -301,6 +301,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertNotIn("*(GType *)event", hook)
         self.assertIn('dlsym(gobj, "g_object_set")', hook)
         self.assertIn('dlsym(gobj, "g_object_get")', hook)
+        self.assertIn('session=%llu pcm-multi-ch before=%d', hook)
+        self.assertIn('session=%llu caps parent=%s', hook)
+        self.assertIn("told_parent", hook)
+        self.assertIn("free_name_locked(parent_name)", hook)
         self.assertIn("return value == 1;", hook)
         self.assertNotIn("g_type_instance_get_class", hook)
         self.assertNotIn("g_object_class_find_property", hook)
@@ -333,6 +337,11 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)
         self.assertIn("static const GstStructure *fake_event_get_structure(GstEvent *event)", harness)
         self.assertIn('struct GstEvent {\n  GstStructure *structure;', harness)
+        self.assertIn('GstTagList-stream', harness)
+        self.assertIn('"stream-collection", "stream-collection"', harness)
+        self.assertIn('session=1 pcm-multi-ch before=0', harness)
+        self.assertIn('session=1 caps parent=lgaudiorender0', harness)
+        self.assertIn('element.name = "lgaudiorender0"', harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
@@ -444,14 +453,16 @@ class PcmhdSourceContractTests(unittest.TestCase):
             's.event_has_name(event, "GstEventFlushStop") || s.event_has_name(event, "flush-stop")) return "flush-stop";',
             's.event_has_name(event, "GstEventFlushStart") || s.event_has_name(event, "flush-start")) return "flush-start";',
             's.event_has_name(event, "GstEventEos") || s.event_has_name(event, "eos")) return "eos";',
-            's.event_has_name(event, "GstEventTag") || s.event_has_name(event, "tag")) return "tag";',
+            's.event_has_name(event, "GstEventTag") || s.event_has_name(event, "tag")',
+            's.event_has_name(event, "GstTagList-stream")) return "tag";',
             's.event_has_name(event, "GstEventLatency")) return "latency";',
             's.event_has_name(event, "GstEventGap")) return "gap";',
             's.event_has_name(event, "GstEventQOS") || s.event_has_name(event, "qos")) return "qos";',
             's.event_has_name(event, "GstEventSeek")) return "seek";',
             's.event_has_name(event, "GstEventStep")) return "step";',
             's.event_has_name(event, "GstEventProtection")) return "protection";',
-            's.event_has_name(event, "GstEventStreamCollection")) return "stream-collection";',
+            's.event_has_name(event, "GstEventStreamCollection")',
+            's.event_has_name(event, "stream-collection")) return "stream-collection";',
             's.event_has_name(event, "GstEventBufferSize")) return "buffersize";',
             's.event_has_name(event, "GstEventSegmentDone")) return "segment-done";',
             's.event_has_name(event, "GstEventSelectStreams")) return "select-streams";',
@@ -481,7 +492,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         for name in ("GstEventCaps", "GstEventQOS", "GstEventTocCurrent",
                      "GstEventSegmentDone", "GstEventInstantRateSyncTime",
-                     "GstEventLgPrivateVendorSpecificEvent"):
+                     "GstEventLgPrivateVendorSpecificEvent", "GstTagList-stream",
+                     '"stream-collection", "stream-collection"'):
             self.assertIn(name, harness, f"the harness must exercise {name}")
         self.assertIn("struct GstEvent {\n  GstStructure *structure;", harness)
         self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)

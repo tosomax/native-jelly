@@ -237,7 +237,10 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
   `gst_object_get_name()`. La classificazione interrogava `gst_event_has_name()` con i nomi stile
   classe: non usa GType, enum numerici o offset di struct; `eos` e `flush-start` restano `other`;
 - `probe removed after X ms` al disarmo, solo se una probe era installata;
-- `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
+- `pcm-multi-ch before=0|1|-1` (lettura PRIMA del setter, per distinguere "già true" da "set riuscito"),
+  `caps parent=<nome>` una sola volta per installazione (conferma che il pad `sink` appartiene al
+  renderer), poi `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà
+  è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
   campi data;
 - `replacement carrier CAPS accepted downstream (send_event=1); original dropped`;
@@ -519,3 +522,33 @@ Come leggere il prossimo run:
 Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
 divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed. Toolchain assente in questa
 lane: compilazione C/Rust e harness C non eseguiti.
+
+### Aggiornamento alla revisione `dts-pcm-caps-parent-diag`
+
+`gst-inspect-1.0 audiosink` sul TV e l'ispezione della libreria ARM 1.24 hanno confermato:
+
+- la factory `audiosink` è `GstLgAudioRender`, derivata da `GstBaseSink` ed **elemento foglia**:
+  il pad `sink` appartiene al renderer, quindi `gst_pad_get_parent(pad)` restituisce proprio
+  l'elemento che espone `pcm-multi-ch` (non serve risalire a un bin intermedio);
+- `pcm-multi-ch` è Boolean, default **false**, readable/writable, descrizione
+  "pcm multi channel for netflix (directmedia)";
+- il template del pad è `audio/x-raw` con rate [1, 384000] e channels [1, 10]: 192 kHz/8ch rientra
+  nel range, quindi il rifiuto osservato non è dovuto a un template troppo stretto;
+- nella libreria 1.24 mancano i nomi struttura `GstEventEos`, `GstEventProtection` e
+  `GstEventStreamCollection`, ma esistono `GstTagList-stream` (usato dagli eventi tag) e
+  `stream-collection` minuscolo (usato dall'evento stream-collection).
+
+Modifiche minime, senza cambi di comportamento:
+
+- `event_label_locked()` accetta anche `GstTagList-stream` per `tag` e `stream-collection` minuscolo
+  per `stream-collection`; nessuna voce esistente è stata rimossa;
+- prima del setter la proprietà viene **letta** e loggata come `pcm-multi-ch before=<valore>`:
+  `before=1` significa "già true", `before=0` che il setter è necessario, `-1` che la proprietà non
+  è leggibile. Il round trip successivo e il fail-closed restano identici;
+- una riga `caps parent=<nome>` (es. `lgaudiorender0`) viene scritta **una sola volta per
+  installazione**, con un contatore dedicato azzerato a ogni disarmo: conferma definitiva che la
+  probe è installata sul renderer. Il nome usa `gst_object_get_name` ed è liberato con
+  `free_name_locked`, come già per `pad=` e per il nome del factory.
+
+Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
+divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed.

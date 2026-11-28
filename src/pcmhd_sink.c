@@ -152,6 +152,8 @@ static __thread int in_real_make;
 static _Atomic unsigned told_caps;
 static _Atomic unsigned told_rewrite;
 static _Atomic unsigned told_refused;
+/* The CAPS-time parent name is logged once per installation, not once per event. */
+static _Atomic unsigned told_parent;
 /* Entry counts are deliberately process-lifetime: the Rust refusal line must be able to say the
  * wrappers were NEVER entered even when every log file is missing. */
 static _Atomic uint64_t make_calls_total;
@@ -214,14 +216,16 @@ static const char *event_label_locked(GstEvent *event) {
   if (s.event_has_name(event, "GstEventFlushStop") || s.event_has_name(event, "flush-stop")) return "flush-stop";
   if (s.event_has_name(event, "GstEventFlushStart") || s.event_has_name(event, "flush-start")) return "flush-start";
   if (s.event_has_name(event, "GstEventEos") || s.event_has_name(event, "eos")) return "eos";
-  if (s.event_has_name(event, "GstEventTag") || s.event_has_name(event, "tag")) return "tag";
+  if (s.event_has_name(event, "GstEventTag") || s.event_has_name(event, "tag")
+      || s.event_has_name(event, "GstTagList-stream")) return "tag";
   if (s.event_has_name(event, "GstEventLatency")) return "latency";
   if (s.event_has_name(event, "GstEventGap")) return "gap";
   if (s.event_has_name(event, "GstEventQOS") || s.event_has_name(event, "qos")) return "qos";
   if (s.event_has_name(event, "GstEventSeek")) return "seek";
   if (s.event_has_name(event, "GstEventStep")) return "step";
   if (s.event_has_name(event, "GstEventProtection")) return "protection";
-  if (s.event_has_name(event, "GstEventStreamCollection")) return "stream-collection";
+  if (s.event_has_name(event, "GstEventStreamCollection")
+      || s.event_has_name(event, "stream-collection")) return "stream-collection";
   if (s.event_has_name(event, "GstEventBufferSize")) return "buffersize";
   if (s.event_has_name(event, "GstEventSegmentDone")) return "segment-done";
   if (s.event_has_name(event, "GstEventSelectStreams")) return "select-streams";
@@ -364,6 +368,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&told_rewrite, 0, memory_order_relaxed);
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
   event_log_session = 0;
   event_log_lines = 0;
   event_log_suppressed = 0;
@@ -584,6 +589,18 @@ static int verify_multi_ch_on_caps_locked(GstPad *pad, uint64_t session) {
   GstElement *sink = s.get_parent(pad);
   if (!sink)
     return 0;
+  /* Read BEFORE the setter so "already true" cannot be confused with a successful set. */
+  int before = -1;
+  s.g_object_get(sink, "pcm-multi-ch", &before, 0);
+  sink_log("session=%llu pcm-multi-ch before=%d", (unsigned long long)session, before);
+  if (atomic_fetch_add_explicit(&told_parent, 1, memory_order_relaxed) == 0) {
+    /* gst-inspect: audiosink is GstLgAudioRender (a GstBaseSink leaf), so the pad's parent IS the
+     * element holding pcm-multi-ch. One line per installation confirms the probe is on the renderer. */
+    char *parent_name = s.object_get_name(sink);
+    sink_log("session=%llu caps parent=%s", (unsigned long long)session,
+             parent_name ? parent_name : "?");
+    free_name_locked(parent_name);
+  }
   s.g_object_set(sink, "pcm-multi-ch", 1, 0);
   int value = -1;
   s.g_object_get(sink, "pcm-multi-ch", &value, 0);

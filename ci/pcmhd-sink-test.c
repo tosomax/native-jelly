@@ -55,6 +55,7 @@ static const char *const event_structure_names[] = {
   "GstEventSelectStreams", "GstEventStreamGroupDone", "GstEventTocCurrent",
   "GstEventTocGlobal", "GstEventTocSelect", "GstEventInstantRateChange",
   "GstEventInstantRateSyncTime", "GstEventLgPrivateVendorSpecificEvent", "caps", "qos",
+  "GstTagList-stream", "stream-collection", /* verified spellings on GStreamer 1.24 */
 };
 
 /* FakeNamedObject is the shared prefix of the objects whose names the hook reads through the
@@ -72,6 +73,7 @@ struct GstPad {
 
 struct GstElement {
   int refs;
+  const char *name; /* FakeNamedObject prefix: gst_object_get_name() on the pad's parent */
   int property;
   int has_property;
   GstPad pad;
@@ -366,6 +368,8 @@ static void reset(void) {
   memset(&element, 0, sizeof(element));
   memset(&replacement_element, 0, sizeof(replacement_element));
   element.has_property = replacement_element.has_property = 1;
+  element.name = "lgaudiorender0";
+  replacement_element.name = "lgaudiorender1";
   base_caps(&carrier_structure, 1);
   carrier_caps.structure = &carrier_structure;
   memset(&replacement_event, 0, sizeof(replacement_event));
@@ -692,24 +696,36 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
     expect_caps(PCMHD_PROBE_DROP, &st, "pcm-multi-ch becomes true on CAPS");
     assert(strstr(hook_log_blob, "pcm-multi-ch on CAPS = 1"));
     assert(strstr(hook_log_blob, "pcm-multi-ch verified on CAPS"));
+    /* The pre-set read distinguishes "already true" from a successful set; the parent name is
+     * logged once per installation and confirms the sink pad belongs to the LG renderer. */
+    assert(strstr(hook_log_blob, "session=1 pcm-multi-ch before=0"));
+    assert(strstr(hook_log_blob, "session=1 caps parent=lgaudiorender0"));
+    assert(count_needles(hook_log_blob, "caps parent=") == 1);
     assert(element.property == 1 && ready_calls == 1 && refused_calls == 0 && send_calls == 1);
     assert(element.refs == 0); /* the parent reference from get_parent was released */
+
+    /* A second CAPS in the same session sees before=1 and must NOT repeat the parent line. */
+    expect_caps(PCMHD_PROBE_DROP, &st, "second CAPS: property already true");
+    assert(strstr(hook_log_blob, "session=1 pcm-multi-ch before=1"));
+    assert(count_needles(hook_log_blob, "caps parent=") == 1);
     nj_pcmhd_disarm();
   }
 }
 
 static void test_structure_name_classification_and_log(void) {
-  /* Each known STRUCTURE name (class-style, plus two lowercase compatibility spellings) must
-   * produce its stable label and appear verbatim in st=. */
+  /* Each known STRUCTURE name (class-style, lowercase fallbacks, GstTagList-stream and lowercase
+   * stream-collection from GStreamer 1.24) must produce its label and appear verbatim in st=. */
   struct FakeEventClass { const char *structure; const char *label; };
   static const struct FakeEventClass classes[] = {
     { "GstEventCaps", "caps" }, { "GstEventStreamStart", "stream-start" },
     { "GstEventSegment", "segment" }, { "GstEventFlushStop", "flush-stop" },
     { "GstEventFlushStart", "flush-start" }, { "GstEventEos", "eos" },
-    { "GstEventTag", "tag" }, { "GstEventLatency", "latency" }, { "GstEventGap", "gap" },
+    { "GstEventTag", "tag" }, { "GstTagList-stream", "tag" },
+    { "GstEventLatency", "latency" }, { "GstEventGap", "gap" },
+    { "GstEventStreamCollection", "stream-collection" },
+    { "stream-collection", "stream-collection" },
     { "GstEventQOS", "qos" }, { "GstEventSeek", "seek" }, { "GstEventStep", "step" },
     { "GstEventProtection", "protection" },
-    { "GstEventStreamCollection", "stream-collection" },
     { "GstEventBufferSize", "buffersize" }, { "GstEventSegmentDone", "segment-done" },
     { "GstEventSelectStreams", "select-streams" },
     { "GstEventStreamGroupDone", "stream-group-done" },
@@ -719,6 +735,14 @@ static void test_structure_name_classification_and_log(void) {
     { "GstEventInstantRateSyncTime", "instant-rate-sync-time" },
     { "caps", "caps" }, { "qos", "qos" }, /* lowercase compatibility */
   };
+  /* Every spelling measured in libgstreamer must be covered by the table or the vendor case. */
+  for (unsigned i = 0; i < sizeof(event_structure_names) / sizeof(event_structure_names[0]); i++) {
+    int covered = !strcmp(event_structure_names[i], "GstEventLgPrivateVendorSpecificEvent");
+    for (unsigned j = 0; !covered && j < sizeof(classes) / sizeof(classes[0]); j++)
+      if (!strcmp(event_structure_names[i], classes[j].structure))
+        covered = 1;
+    assert(covered);
+  }
   reset();
   install_for_test();
   uint64_t e0, c0, s0, f0;

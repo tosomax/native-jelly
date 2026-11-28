@@ -247,11 +247,25 @@ check('known event structure names are classified by gst_event_has_name; "other"
 check('lowercase type names remain a compatibility fallback',
       all(f's.event_has_name(event, "{low}")' in hook
           for low in ('caps', 'stream-start', 'segment', 'flush-stop', 'flush-start', 'eos', 'tag', 'qos')))
+check('GStreamer 1.24 tag and stream-collection structure spellings are accepted',
+      's.event_has_name(event, "GstTagList-stream")' in hook
+      and 's.event_has_name(event, "stream-collection")' in hook
+      and '"GstTagList-stream", "tag"' in harness
+      and '"stream-collection", "stream-collection"' in harness)
 check('no GType ABI and no struct offsets are used for classification',
       all(banned not in hook for banned in (
           'g_type_name', 'typedef unsigned long GType', '*(GType *)event',
           'gst_pad_probe_info_type', 'G_TYPE_INSTANCE', 'GstEventImpl', '->type', '->data'))
       and 'class-style spelling' in hook and 'NO structure' in hook)
+check('CAPS logs the pre-set property value and the renderer parent name once per session',
+      'session=%llu pcm-multi-ch before=%d' in hook
+      and 'session=%llu caps parent=%s' in hook
+      and 'static _Atomic unsigned told_parent' in hook
+      and 'atomic_store_explicit(&told_parent, 0, memory_order_relaxed)' in hook
+      and 'free_name_locked(parent_name)' in hook
+      and 'session=1 pcm-multi-ch before=0' in harness
+      and 'session=1 pcm-multi-ch before=1' in harness
+      and 'count_needles(hook_log_blob, "caps parent=") == 1' in harness)
 check('harness exercises structure names, st= lines, vendor names and no-structure events',
       'test_structure_name_classification_and_log' in harness
       and 'EVENT session=1 pad=sink type=caps st=GstEventCaps' in harness
