@@ -126,19 +126,20 @@ caps carrier.
 La revisione non legge più `GstPadProbeInfo.data` o `GstEvent.type` a offset hard-coded. Usa:
 
 - `gst_pad_probe_info_get_event()`;
-- `gst_event_has_name()` per classificare gli eventi: `gst_event_get_type()` in GStreamer 1.x è la
-  funzione **GType** della classe, non l'accessor del tipo evento — passarla a
-  `gst_event_type_get_name()` produceva `unknown` anche per un CAPS reale. La classificazione interroga
-  tutti i nomi standard GStreamer 1.x (più alcune grafie custom legacy), in ordine di probabilità,
-  con fallback `other`. Nessun enum numerico, nessun offset di `GstEvent`, `GstPadProbeInfo` o
-  `GTypeInstance`, e nessun accessore del tipo della probe: `gst_pad_probe_info_type` non esiste, e
+- il **GType concreto** letto dal primo campo pubblico di `GstMiniObject` (`*(GType *)event`) e
+  trasformato in nome classe con `g_type_name()` di libgobject, simbolo **obbligatorio**: se manca,
+  la probe non viene armata. `gst_event_get_type()` in GStreamer 1.x è la funzione GType della classe,
+  non l'accessor del tipo evento — passarla a `gst_event_type_get_name()` produceva `unknown` anche
+  per un CAPS reale. `gst_event_has_name()` è stato **rimosso**: su GStreamer 1.28.9 confronta il
+  **nome della struttura** dell'evento (struttura a offset privato) e ritorna FALSE se la struttura
+  è NULL — le CAPS possono non averla, quindi `has_name(event,"caps")` non riconosce le CAPS.
+  Nessun enum numerico, nessun offset di `GstEvent`, `GstPadProbeInfo` o `GTypeInstance`, e nessun
+  accessore del tipo della probe: `gst_pad_probe_info_type` non esiste e
   `gst_pad_probe_info_get_type` esiste solo da GStreamer 1.28. La maschera `0x140` garantisce che la
   callback riceva solo eventi downstream/flush (nessun warning `GST_IS_EVENT` nel run TV);
 - `gst_object_get_name()` anche per il nome del pad nelle righe `EVENT`: la copia restituita viene
   liberata con `g_free` di libglib, risolto come simbolo **opzionale**; se manca, il nome resta
-  vivo per la durata del log (al massimo 64 righe per sessione) invece di usare un allocator ipotetico.
-  Nota: `gst_event_has_name()` confronta il **nome della struttura** dell'evento: eventi senza struttura
-  (per esempio `eos` e `flush-start` stock) restano etichettati `other` anche dopo l'estensione;
+  vivo per la durata del log (al massimo 64 righe per sessione) invece di usare un allocator ipotetico;
 - `g_object_set()` + `g_object_get()` per impostare e verificare `pcm-multi-ch` **sull'evento CAPS**;
   le macro `G_OBJECT_GET_CLASS`/`G_TYPE_INSTANCE_GET_CLASS` non sono simboli esportati e non vengono
   risolte;
@@ -220,14 +221,16 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - `symbols resolved through public GStreamer/GObject APIs`;
 - `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto) e
   `probe installed at <ms>`;
-- `EVENT session=N pad=<nome-pad> type=<nome> t=<ms>` per ogni evento che raggiunge la probe, fino
-  a 64 righe per sessione, poi una sola riga `EVENT session=N suppressed after 64 events`. `<nome>`
-  è uno dei nomi standard GStreamer 1.x chiesti con `gst_event_has_name()` (caps, stream-start,
-  segment, eos, stream-collection, flush-start, flush-stop, tag, latency, reconfigure, gap, qos,
-  seek, navigation, buffersize, sink-message, step, toc, protection, le varianti custom,
-  select-streams, segment-done, toc-select, stream-group-done, instant-rate-change,
-  instant-rate-sync-time) oppure `other`. `<nome-pad>` viene dal pubblico `gst_object_get_name()`;
-  la classificazione non usa la funzione GType, enum numerici o offset di struct;
+- `EVENT session=N pad=<nome-pad> type=<etichetta> gtype=<classe> t=<ms>` per ogni evento che
+  raggiunge la probe, fino a 64 righe per sessione, poi una sola riga
+  `EVENT session=N suppressed after 64 events`. `<etichetta>` è stabile (`caps`, `stream-start`,
+  `segment`, `eos`, `flush-start`, `flush-stop`, `tag`, `latency`, `reconfigure`, `gap`, `qos`,
+  `seek`, `navigation`, `step`, `toc`, `protection`, `stream-collection`, `sink-message`,
+  `buffersize`, le varianti custom) oppure `other`. `<classe>` è il nome grezzo restituito da
+  `g_type_name()` (es. `GstEventCaps`), troncato a 64 caratteri, oppure `?` se il nome non esiste:
+  è così che si leggono gli eventi proprietari LG. `<nome-pad>` viene dal pubblico
+  `gst_object_get_name()`. La classificazione non usa la funzione GType, enum numerici o offset di
+  struct: legge solo il primo campo pubblico di `GstMiniObject`;
 - `probe removed after X ms` al disarmo, solo se una probe era installata;
 - `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
@@ -271,7 +274,9 @@ Il run `7515f47f` (`docs/evidence/pcmhd-caps-diag-tv-result.md`) ha mostrato la 
   `pcmhd-sink: EVENT session=N type=<nome> t=<ms>`; il nome è scelto con `gst_event_has_name()`
   (`caps`, `stream-start`, `flush-start`, `flush-stop`, `segment`, `eos`, altrimenti `other`). La
   sequenza è completa fino a 64 righe per sessione, poi una sola riga di soppressione: non si perde
-  il fatto che un evento sia arrivato dopo il cap, perché i contatori continuano;
+  il fatto che un evento sia arrivato dopo il cap, perché i contatori continuano. Formato e
+  classificazione di questa revisione sono storici: vedere le due revisioni diagnostiche successive
+  in fondo al documento;
 - contatori atomici process-lifetime (`events`, `caps`, `start`, `flush`) sono letti da Rust con
   `pcmhd_event_counts()` e aggiunti al messaggio di rifiuto. `stream-start` e i due `flush-*` sono
   riconosciuti per nome, non per enum numerico;
@@ -423,3 +428,40 @@ Come leggere il prossimo run:
 divieto di feed prima di `PCMHD_SINK_READY` e il fail-closed sono invariati. Aggiornati harness C,
 test del gate ELF e verificatore statico. Toolchain assente in questa lane: compilazione C/Rust e
 harness C non eseguiti.
+
+### Aggiornamento alla revisione `dts-pcm-gtype-class` (correzione)
+
+Il disassemblaggio di `/usr/lib/libgstreamer-1.0.so.0` 1.28.9 ha smentito l'assunto su cui era
+basata la sezione precedente: `gst_event_has_name()` **non** confronta il nome del tipo evento, ma
+legge il campo `structure` dell'evento (offset privato 0x34) e chiama `gst_structure_has_name()`;
+se la struttura è NULL ritorna FALSE. Le CAPS possono non avere struttura, quindi
+`has_name(event,"caps")` è falso anche per una CAPS reale: il mancato riconoscimento delle CAPS sul
+TV **non** dimostra che la probe sia sul pad sbagliato.
+
+La classificazione usa ora solo ABI pubblica:
+
+- `GstMiniObject` ha `GType type` come **primo campo** documentato: `GType t = *(GType *)event;`
+  è la classe concreta (`GstEventCaps`, `GstEventStreamStart`, …), non un offset della struct privata
+  `GstEvent`;
+- `g_type_name()` di libgobject (simbolo obbligatorio, al pari di `g_object_set/get`) dà il nome
+  della classe; se manca, la hook resta disarmata con `NOT ARMED: libgobject has no g_type_name`;
+- 24 classi note sono mappate su etichette stabili (`caps`, `stream-start`, ..., `custom-both-omp`);
+  le altre restano `other`, ma il nome grezzo della classe è loggato in `gtype=` (troncato a 64
+  caratteri, `?` se `g_type_name` ritorna NULL). Così un evento proprietario LG è identificabile
+  anche senza conoscerne l'enumerazione;
+- `gst_event_has_name()` e i 33 nomi della revisione precedente sono stati **rimossi** dalla
+  classificazione; `pad=` resta come nella revisione `dts-pcm-probe-ident`.
+
+Come leggere il run successivo:
+
+| Evidenza nel log eventi | Interpretazione |
+|---|---|
+| `type=caps gtype=GstEventCaps` con `pad=lgaudiorender0:sink` | la probe riceve le CAPS: il precedente `other` era un effetto della API sbagliata, non un pad errato. |
+| `type=other gtype=GstEvent<nomeLG>` | evento proprietario LG: il nome grezzo identifica l'emittente senza bisogno di enum. |
+| `type=other gtype=?` | `g_type_name` non ha restituito un nome per quella GType; il contatore `other` resta valido. |
+| `sink CAPS ... rate=44100` | la forma negoziata resta 44.1 kHz/8ch: il carrier non parte per la validazione 192 kHz/8ch, che **non** va rilassata. |
+| `NOT ARMED: libgobject has no g_type_name` | il firmware non esporta il simbolo obbligatorio: nessuna probe installata, fail-closed invariato. |
+
+Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
+divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed. Toolchain assente in questa
+lane: compilazione C/Rust e harness C non eseguiti.

@@ -291,12 +291,15 @@ class PcmhdSourceContractTests(unittest.TestCase):
     def test_c_hook_uses_public_event_abi_and_balanced_pad_ownership(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         self.assertIn("gst_pad_probe_info_get_event", hook)
-        self.assertIn("gst_event_has_name", hook)
-        self.assertIn('SYM(event_has_name, "gst_event_has_name")', hook)
+        self.assertNotIn("s.event_has_name", hook)
+        self.assertNotIn('SYM(event_has_name, "gst_event_has_name")', hook)
         self.assertNotIn('dlsym(gst, "gst_event_get_type")', hook)
         self.assertNotIn('dlsym(gst, "gst_event_type_get_name")', hook)
         self.assertIn('dlsym(gobj, "g_object_set")', hook)
         self.assertIn('dlsym(gobj, "g_object_get")', hook)
+        self.assertIn('dlsym(gobj, "g_type_name")', hook)
+        self.assertIn('NOT ARMED: libgobject has no g_type_name', hook)
+        self.assertIn("GType t = *(GType *)event;", hook)
         self.assertIn("return value == 1;", hook)
         self.assertNotIn("g_type_instance_get_class", hook)
         self.assertNotIn("g_object_class_find_property", hook)
@@ -313,17 +316,20 @@ class PcmhdSourceContractTests(unittest.TestCase):
         resolved = set(re.findall(r'(?:SYM\([^,]+,\s*|dlsym\([^,]+,\s*)"([^"]+)"', hook))
         fakes = set(re.findall(r'SYM\("([^"]+)"', harness))
         # Both factory symbols are resolved only by the interposers; the harness supplies its own
-        # fake real functions for them, outside the SYM() probe-symbol table. gst_pad_get_parent is
-        # likewise handled by a direct if() in the harness so it can be made absent (macro case).
+        # fake real functions for them, outside the SYM() probe-symbol table. gst_pad_get_parent and
+        # g_type_name are handled by direct if()s so the harness can make them absent.
+        fakes.add("g_type_name")
         self.assertEqual(resolved - {PCMHD_MAKE, PCMHD_CREATE, "gst_pad_get_parent"}, fakes)
         self.assertFalse(fakes - resolved)
         self.assertNotIn("g_type_instance_get_class", resolved)
         self.assertNotIn("g_type_instance_get_class", fakes)
         self.assertIn("g_object_get", resolved)
-        self.assertIn('replacement_event.name = "caps"', harness)
-        self.assertIn('GstEvent event = { name, &caps }', harness)
+        self.assertIn("g_type_name", resolved)
+        self.assertIn('replacement_event.type = FAKE_TYPE_CAPS', harness)
+        self.assertIn('GstEvent event = { type, &caps }', harness)
         self.assertIn("CAPS case '%s': got=%d expected=%d", harness)
-        self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)
+        self.assertIn("static const char *fake_g_type_name(GType type)", harness)
+        self.assertIn('struct GstEvent {\n  GType type;', harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
@@ -396,67 +402,76 @@ class PcmhdSourceContractTests(unittest.TestCase):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
         feed = (ROOT / "rust-modules/src/ff.rs").read_text()
         self.assertIn("#define PCMHD_EVENT_LOG_CAP 64", hook)
-        self.assertIn('EVENT session=%llu pad=%s type=%s t=%llums', hook)
+        self.assertIn('EVENT session=%llu pad=%s type=%s gtype=%s t=%llums', hook)
         self.assertIn('EVENT session=%llu suppressed after %u events', hook)
-        self.assertIn("log_probe_event_locked(session, pad, label)", hook)
+        self.assertIn("log_probe_event_locked(session, pad, label, gtype)", hook)
+        self.assertIn("event_label_locked(event, gtype, sizeof(gtype))", hook)
+        self.assertIn("#define PCMHD_GTYPE_NAME_MAX 64", hook)
         self.assertIn("s.object_get_name(pad)", hook)
         self.assertIn("free_name_locked(pad_name)", hook)
         self.assertIn('SYM(object_get_name, "gst_object_get_name")', hook)
         self.assertIn('dlsym(glib, "g_free")', hook)
-        self.assertIn("event_label_locked(event)", hook)
-        self.assertIn('if (s.event_has_name(event, "segment")) return "segment";', hook)
-        self.assertIn('if (s.event_has_name(event, "eos")) return "eos";', hook)
+        self.assertIn('if (!strcmp(cls, "GstEventCaps")) return "caps";', hook)
+        self.assertIn('if (!strcmp(cls, "GstEventCustomBothOmp")) return "custom-both-omp";', hook)
         self.assertLess(hook.index("static void sink_log(const char *fmt, ...);"),
                         hook.index("static void log_probe_event_locked(uint64_t session"),
                         "sink_log() must be declared before log_probe_event_locked uses it (-Werror)")
         self.assertLess(hook.index("static void free_name_locked(char *name);"),
                         hook.index("static void log_probe_event_locked(uint64_t session"),
                         "free_name_locked() must be declared before log_probe_event_locked uses it (-Werror)")
-        self.assertIn('"stream-start"', hook)
-        self.assertIn('"flush-start"', hook)
-        self.assertIn('"flush-stop"', hook)
         self.assertIn("void nj_pcmhd_event_counts(uint64_t *events, uint64_t *caps,", hook)
         self.assertIn("probe installed at %llums", hook)
         self.assertIn("probe removed after %llu ms", hook)
         self.assertIn("pub(crate) fn pcmhd_event_counts", carrier)
         self.assertIn("events={events} caps={caps} start={start} flush={flush}", feed)
-        self.assertIn('invoke_event_name("stream-start", &carrier_structure)', harness)
-        self.assertIn('invoke_event_name("flush-start", &carrier_structure)', harness)
+        self.assertIn("FAKE_TYPE_STREAM_START", harness)
+        self.assertIn("FAKE_TYPE_FLUSH_START", harness)
         self.assertIn('assert(!strstr(hook_log_blob, "type=unknown"));', harness)
-        self.assertIn("EVENT session=1 pad=sink type=caps", harness)
+        self.assertIn("EVENT session=1 pad=sink type=caps gtype=GstEventCaps", harness)
         self.assertIn("test_event_log_counts_and_probe_timing", harness)
-        self.assertIn("test_all_standard_event_names_and_unknown_label", harness)
+        self.assertIn("test_gtype_classification_and_log", harness)
 
-    def test_event_names_use_only_the_public_name_accessor_and_no_struct_offsets(self):
+    def test_gtype_classification_uses_public_abi_not_structure_names(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         expected = {
-            "caps", "stream-start", "segment", "eos", "stream-collection",
-            "flush-start", "flush-stop", "tag", "latency", "reconfigure", "gap",
-            "qos", "seek", "navigation", "buffersize", "sink-message", "step",
-            "toc", "protection", "custom-downstream", "custom-upstream",
-            "custom-both", "custom-downstream-oob", "custom-downstream-sticky",
-            "custom-both-oob", "custom-downstream-omp", "custom-inband",
-            "select-streams", "segment-done", "toc-select", "stream-group-done",
-            "instant-rate-change", "instant-rate-sync-time",
+            "GstEventCaps": "caps", "GstEventStreamStart": "stream-start",
+            "GstEventFlushStart": "flush-start", "GstEventFlushStop": "flush-stop",
+            "GstEventSegment": "segment", "GstEventEos": "eos", "GstEventTag": "tag",
+            "GstEventLatency": "latency", "GstEventReconfigure": "reconfigure",
+            "GstEventGap": "gap", "GstEventQos": "qos", "GstEventSeek": "seek",
+            "GstEventNavigation": "navigation", "GstEventStep": "step", "GstEventToc": "toc",
+            "GstEventProtection": "protection", "GstEventStreamCollection": "stream-collection",
+            "GstEventSinkMessage": "sink-message", "GstEventBufferSize": "buffersize",
+            "GstEventCustomDownstream": "custom-downstream",
+            "GstEventCustomUpstream": "custom-upstream",
+            "GstEventCustomDownstreamOmp": "custom-downstream-omp",
+            "GstEventCustomBoth": "custom-both", "GstEventCustomBothOmp": "custom-both-omp",
         }
-        labels = set(re.findall(r's\.event_has_name\(event, "([^"]+)"\)', hook))
-        self.assertEqual(labels, expected, "every standard GStreamer 1.x event name must be asked via gst_event_has_name")
+        mappings = dict(re.findall(r'!strcmp\(cls, "(GstEvent[^"]+)"\)\) return "([^"]+)";', hook))
+        self.assertEqual(mappings, expected, "every known event class must map to a stable label")
         start = hook.index("static const char *event_label_locked(")
         end = hook.index("/* pcmhd_lock must be held.", start)
         classifier = hook[start:end]
-        self.assertNotIn("gst_event_get_type", classifier)
-        self.assertNotIn("gst_event_type_get_name", classifier)
-        self.assertNotIn("gst_event_get_structure", classifier)
+        self.assertIn("GType t = *(GType *)event;", classifier)
+        self.assertIn("const char *cls = s.type_name(t);", classifier)
+        for forbidden in ("gst_event_get_type", "gst_event_type_get_name", "gst_event_has_name",
+                          "gst_event_get_structure", "g_type_instance_get_class"):
+            self.assertNotIn(forbidden, classifier, f"forbidden in classifier: {forbidden}")
         self.assertIn('return "other";', classifier)
-        # No struct offsets: the public accessors and the mask are the only source of truth.
-        for forbidden in ("gst_pad_probe_info_type", "g_type_name", "G_TYPE_INSTANCE",
-                          "GstEventImpl", "->type", "->data", "PCMHD_EVENT_TYPE_OFFSET"):
+        # Why the name-based API was dropped: it compares the event STRUCTURE name.
+        self.assertIn("gst_event_has_name() reads", hook)
+        self.assertIn("no structure", hook)
+        # No struct offsets: only the documented first GstMiniObject GType field is dereferenced.
+        for forbidden in ("gst_pad_probe_info_type", "G_TYPE_INSTANCE", "GstEventImpl",
+                          "->type", "->data", "PCMHD_EVENT_TYPE_OFFSET"):
             self.assertNotIn(forbidden, hook, f"forbidden struct/type accessor: {forbidden}")
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
-        harness_names = set(re.findall(r'"([^"]+)"', harness))
-        self.assertTrue(expected <= harness_names, "the harness must exercise every label name")
-        self.assertIn("static const char *fake_object_get_name(void *object)", harness)
-        self.assertIn("named.name = name", harness)
+        for cls in expected:
+            self.assertIn(cls, harness, f"the harness must exercise {cls}")
+        self.assertIn("struct GstEvent {\n  GType type;", harness)
+        self.assertIn("static const char *fake_g_type_name(GType type)", harness)
+        self.assertIn("NOT ARMED: libgobject has no g_type_name", harness)
+        self.assertIn("ExceedingSixtyFo t=", harness)  # raw class name truncated at 64 chars
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()

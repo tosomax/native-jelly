@@ -67,6 +67,8 @@ typedef struct GstEvent GstEvent;
 typedef struct GstCaps GstCaps;
 typedef struct GstStructure GstStructure;
 typedef struct GstPadProbeInfo GstPadProbeInfo;
+/* GObject's documented GType is an unsigned long; it is the FIRST field of GstMiniObject. */
+typedef unsigned long GType;
 
 GstElement *gst_element_factory_make(const char *factory, const char *name);
 GstElement *gst_element_factory_create(GstElementFactory *factory, const char *name);
@@ -87,8 +89,9 @@ typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
 /* gst_event_get_type() is the GType class function in GStreamer 1.x, NOT the event type accessor.
- * The public, exported way to classify an event without struct offsets is gst_event_has_name(). */
-typedef int (*event_has_name_fn)(const GstEvent *, const char *);
+ * The concrete class is read from the public GstMiniObject ABI (first field, GType) and named with
+ * the exported g_type_name(): no private GstEvent layout and no structure-based name API. */
+typedef const char *(*type_name_fn)(GType type);
 typedef GstCaps *(*caps_from_string_fn)(const char *);
 typedef GstStructure *(*caps_get_structure_fn)(const GstCaps *, unsigned int);
 typedef const char *(*structure_get_name_fn)(const GstStructure *);
@@ -118,7 +121,7 @@ struct syms {
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
-  event_has_name_fn event_has_name;
+  type_name_fn type_name;
   caps_from_string_fn caps_from_string;
   caps_get_structure_fn caps_get_structure;
   structure_get_name_fn structure_get_name;
@@ -195,59 +198,59 @@ static void sink_log(const char *fmt, ...);
 static void *lib(const char *soname);
 static void free_name_locked(char *name);
 
-/* Classify through the public exported gst_event_has_name(). GStreamer 1.x's
- * gst_event_get_type() is the GType class function, so feeding it to
- * gst_event_type_get_name() produced "unknown" for real CAPS on the TV.
- * The probe mask is EVENT_DOWNSTREAM|EVENT_FLUSH: GStreamer only invokes the callback for those
- * events (the TV run showed no GST_IS_EVENT warning), so no separate item-type accessor is needed.
- * Every standard GStreamer 1.x name is asked in turn, most likely first; legacy custom spellings
- * are included so a name the running version never uses simply does not match. Fallback "other".
- * Only public APIs: no GstEvent/GstPadProbeInfo/GTypeInstance struct offsets and no numeric enums.
- * Note that gst_event_has_name() tests the EVENT STRUCTURE name: events with no structure (e.g.
- * EOS or FLUSH_START on stock GStreamer) still end up as "other" by design. */
-static const char *event_label_locked(const GstEvent *event) {
-  if (!s.event_has_name)
+/* Classify through the concrete GType class name. On GStreamer 1.28.9 gst_event_has_name() reads
+ * the event's STRUCTURE name (structure reached at a private offset) and returns FALSE when there
+ * is no structure; CAPS events can have none, which is why name-based classification never saw
+ * them. GstMiniObject's public ABI starts with `GType type`, so `*(GType *)event` is the concrete
+ * class (GstEventCaps, GstEventStreamStart, ...), NOT an offset into the private GstEvent struct.
+ * Unknown classes keep the "other" counter label but their raw class name is still logged. */
+#define PCMHD_GTYPE_NAME_MAX 64
+static const char *event_label_locked(GstEvent *event, char *gtype, size_t gtype_size) {
+  if (gtype && gtype_size)
+    gtype[0] = 0;
+  if (!s.type_name || !event)
     return "other";
-  if (s.event_has_name(event, "caps")) return "caps";
-  if (s.event_has_name(event, "stream-start")) return "stream-start";
-  if (s.event_has_name(event, "segment")) return "segment";
-  if (s.event_has_name(event, "eos")) return "eos";
-  if (s.event_has_name(event, "stream-collection")) return "stream-collection";
-  if (s.event_has_name(event, "flush-start")) return "flush-start";
-  if (s.event_has_name(event, "flush-stop")) return "flush-stop";
-  if (s.event_has_name(event, "tag")) return "tag";
-  if (s.event_has_name(event, "latency")) return "latency";
-  if (s.event_has_name(event, "reconfigure")) return "reconfigure";
-  if (s.event_has_name(event, "gap")) return "gap";
-  if (s.event_has_name(event, "qos")) return "qos";
-  if (s.event_has_name(event, "seek")) return "seek";
-  if (s.event_has_name(event, "navigation")) return "navigation";
-  if (s.event_has_name(event, "buffersize")) return "buffersize";
-  if (s.event_has_name(event, "sink-message")) return "sink-message";
-  if (s.event_has_name(event, "step")) return "step";
-  if (s.event_has_name(event, "toc")) return "toc";
-  if (s.event_has_name(event, "protection")) return "protection";
-  if (s.event_has_name(event, "custom-downstream")) return "custom-downstream";
-  if (s.event_has_name(event, "custom-upstream")) return "custom-upstream";
-  if (s.event_has_name(event, "custom-both")) return "custom-both";
-  if (s.event_has_name(event, "custom-downstream-oob")) return "custom-downstream-oob";
-  if (s.event_has_name(event, "custom-downstream-sticky")) return "custom-downstream-sticky";
-  if (s.event_has_name(event, "custom-both-oob")) return "custom-both-oob";
-  if (s.event_has_name(event, "custom-downstream-omp")) return "custom-downstream-omp";
-  if (s.event_has_name(event, "custom-inband")) return "custom-inband";
-  if (s.event_has_name(event, "select-streams")) return "select-streams";
-  if (s.event_has_name(event, "segment-done")) return "segment-done";
-  if (s.event_has_name(event, "toc-select")) return "toc-select";
-  if (s.event_has_name(event, "stream-group-done")) return "stream-group-done";
-  if (s.event_has_name(event, "instant-rate-change")) return "instant-rate-change";
-  if (s.event_has_name(event, "instant-rate-sync-time")) return "instant-rate-sync-time";
+  GType t = *(GType *)event;
+  const char *cls = s.type_name(t);
+  if (!cls) {
+    if (gtype && gtype_size)
+      snprintf(gtype, gtype_size, "?");
+    return "other";
+  }
+  if (gtype && gtype_size)
+    snprintf(gtype, gtype_size, "%s", cls); /* at most PCMHD_GTYPE_NAME_MAX visible chars */
+  if (!strcmp(cls, "GstEventCaps")) return "caps";
+  if (!strcmp(cls, "GstEventStreamStart")) return "stream-start";
+  if (!strcmp(cls, "GstEventFlushStart")) return "flush-start";
+  if (!strcmp(cls, "GstEventFlushStop")) return "flush-stop";
+  if (!strcmp(cls, "GstEventSegment")) return "segment";
+  if (!strcmp(cls, "GstEventEos")) return "eos";
+  if (!strcmp(cls, "GstEventTag")) return "tag";
+  if (!strcmp(cls, "GstEventLatency")) return "latency";
+  if (!strcmp(cls, "GstEventReconfigure")) return "reconfigure";
+  if (!strcmp(cls, "GstEventGap")) return "gap";
+  if (!strcmp(cls, "GstEventQos")) return "qos";
+  if (!strcmp(cls, "GstEventSeek")) return "seek";
+  if (!strcmp(cls, "GstEventNavigation")) return "navigation";
+  if (!strcmp(cls, "GstEventStep")) return "step";
+  if (!strcmp(cls, "GstEventToc")) return "toc";
+  if (!strcmp(cls, "GstEventProtection")) return "protection";
+  if (!strcmp(cls, "GstEventStreamCollection")) return "stream-collection";
+  if (!strcmp(cls, "GstEventSinkMessage")) return "sink-message";
+  if (!strcmp(cls, "GstEventBufferSize")) return "buffersize";
+  if (!strcmp(cls, "GstEventCustomDownstream")) return "custom-downstream";
+  if (!strcmp(cls, "GstEventCustomUpstream")) return "custom-upstream";
+  if (!strcmp(cls, "GstEventCustomDownstreamOmp")) return "custom-downstream-omp";
+  if (!strcmp(cls, "GstEventCustomBoth")) return "custom-both";
+  if (!strcmp(cls, "GstEventCustomBothOmp")) return "custom-both-omp";
   return "other";
 }
 
 /* pcmhd_lock must be held. `label` comes from event_label_locked() above. Every event reaching the
  * probe is counted first; only the log lines are bounded. The pad name uses the already resolved
  * public gst_object_get_name(); its copy is released with g_free when that optional symbol exists. */
-static void log_probe_event_locked(uint64_t session, GstPad *pad, const char *label) {
+static void log_probe_event_locked(uint64_t session, GstPad *pad, const char *label,
+                                   const char *gtype) {
   atomic_fetch_add_explicit(&events_total, 1, memory_order_relaxed);
   if (!strcmp(label, "caps"))
     atomic_fetch_add_explicit(&events_caps, 1, memory_order_relaxed);
@@ -271,9 +274,9 @@ static void log_probe_event_locked(uint64_t session, GstPad *pad, const char *la
   }
   event_log_lines++;
   char *pad_name = pad && s.object_get_name ? s.object_get_name(pad) : 0;
-  sink_log("EVENT session=%llu pad=%s type=%s t=%llums",
+  sink_log("EVENT session=%llu pad=%s type=%s gtype=%s t=%llums",
            (unsigned long long)session, pad_name ? pad_name : "?", label,
-           (unsigned long long)monotonic_ms());
+           gtype ? gtype : "?", (unsigned long long)monotonic_ms());
   /* gst_object_get_name() returns a g_free-able copy. g_free is resolved optionally in
    * resolve_probe_locked(); if it is absent, deliberately keep the bounded name (at most
    * PCMHD_EVENT_LOG_CAP lines per session) instead of freeing with a guessed allocator. */
@@ -480,7 +483,6 @@ static int resolve_probe_locked(void) {
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
-  SYM(event_has_name, "gst_event_has_name");
   SYM(caps_from_string, "gst_caps_from_string");
   SYM(caps_get_structure, "gst_caps_get_structure");
   SYM(structure_get_name, "gst_structure_get_name");
@@ -507,6 +509,13 @@ static int resolve_probe_locked(void) {
   *(void **)(&s.g_object_get) = dlsym(gobj, "g_object_get");
   if (!s.g_object_set || !s.g_object_get) {
     sink_log("NOT ARMED: libgobject lacks public property set/get functions");
+    return 0;
+  }
+  /* Mandatory, like the property accessors: g_type_name() names the concrete event class
+   * obtained from GstMiniObject's public ABI. gst_event_has_name() is deliberately NOT used. */
+  *(void **)(&s.type_name) = dlsym(gobj, "g_type_name");
+  if (!s.type_name) {
+    sink_log("NOT ARMED: libgobject has no g_type_name");
     return 0;
   }
   /* Optional, never a disarming condition: release the g_free-able pad-name copies used by the
@@ -608,13 +617,14 @@ static int on_event(GstPad *pad, void *info, void *user) {
   int state;
   const char *label = 0;
   /* Log EVERY event reaching the probe — including while disarmed and the nested carrier CAPS —
-   * before any arming check. Classification uses gst_event_has_name(), not the GType function. */
-  if (info && s.probe_info_get_event && s.event_has_name) {
+   * before any arming check. Classification uses the public GstMiniObject GType/GObject class name. */
+  if (info && s.probe_info_get_event) {
     event = s.probe_info_get_event((GstPadProbeInfo *)info);
     if (event) {
+      char gtype[PCMHD_GTYPE_NAME_MAX + 1];
       pthread_mutex_lock(&pcmhd_lock);
-      label = event_label_locked(event);
-      log_probe_event_locked(session, pad, label);
+      label = event_label_locked(event, gtype, sizeof(gtype));
+      log_probe_event_locked(session, pad, label, gtype);
       pthread_mutex_unlock(&pcmhd_lock);
     }
   }

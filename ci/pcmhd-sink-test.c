@@ -39,10 +39,41 @@ struct GstCaps {
   GstStructure *structure;
 };
 
-/* Events are classified by name through gst_event_has_name(), never by a numeric type enum. */
+/* The hook reads the concrete GType from GstMiniObject's documented first field, so the fake event
+ * starts with GType too. The remaining field is the CAPS payload used by the handshake. */
 struct GstEvent {
-  const char *name;
+  GType type;
   GstCaps *caps;
+};
+
+/* Small stand-ins for GStreamer's registered GTypes; fake_g_type_name maps them to class names. */
+enum {
+  FAKE_TYPE_CAPS = 1,
+  FAKE_TYPE_STREAM_START,
+  FAKE_TYPE_FLUSH_START,
+  FAKE_TYPE_FLUSH_STOP,
+  FAKE_TYPE_SEGMENT,
+  FAKE_TYPE_EOS,
+  FAKE_TYPE_TAG,
+  FAKE_TYPE_LATENCY,
+  FAKE_TYPE_RECONFIGURE,
+  FAKE_TYPE_GAP,
+  FAKE_TYPE_QOS,
+  FAKE_TYPE_SEEK,
+  FAKE_TYPE_NAVIGATION,
+  FAKE_TYPE_STEP,
+  FAKE_TYPE_TOC,
+  FAKE_TYPE_PROTECTION,
+  FAKE_TYPE_STREAM_COLLECTION,
+  FAKE_TYPE_SINK_MESSAGE,
+  FAKE_TYPE_BUFFER_SIZE,
+  FAKE_TYPE_CUSTOM_DOWNSTREAM,
+  FAKE_TYPE_CUSTOM_UPSTREAM,
+  FAKE_TYPE_CUSTOM_DOWNSTREAM_OMP,
+  FAKE_TYPE_CUSTOM_BOTH,
+  FAKE_TYPE_CUSTOM_BOTH_OMP,
+  FAKE_TYPE_VENDOR_PRIVATE,
+  FAKE_TYPE_NO_NAME,
 };
 
 /* FakeNamedObject is the shared prefix of the objects whose names the hook reads through the
@@ -84,6 +115,7 @@ static int make_calls;
 static int make_missing;
 static int make_calls_create; /* fake real make calls the create wrapper internally */
 static int probe_symbols_missing;
+static int type_name_missing; /* model a libgobject without the mandatory g_type_name export */
 static int add_probe_fail;
 static int add_probe_calls;
 /* The LG renderer opens after creation: the property only round-trips while a CAPS event runs. */
@@ -189,16 +221,45 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
 }
 
 static GstEvent *fake_event_new_caps(GstCaps *caps) {
-  replacement_event.name = "caps";
+  replacement_event.type = FAKE_TYPE_CAPS;
   replacement_event.caps = caps;
   return &replacement_event;
 }
 
 static void fake_event_parse_caps(GstEvent *event, GstCaps **caps) { *caps = event->caps; }
 static GstEvent *fake_probe_info_get_event(GstPadProbeInfo *info) { return ((FakeProbeInfo *)info)->event; }
-/* Public gst_event_has_name() ABI: a plain name compare, no struct offsets or GType function. */
-static int fake_event_has_name(const GstEvent *event, const char *name) {
-  return event && event->name && !strcmp(event->name, name);
+/* Public g_type_name ABI: GType -> registered class name. FAKE_TYPE_VENDOR_PRIVATE is deliberately
+ * longer than 64 chars so the log's truncation is exercised; FAKE_TYPE_NO_NAME returns NULL. */
+static const char *fake_g_type_name(GType type) {
+  switch (type) {
+    case FAKE_TYPE_CAPS: return "GstEventCaps";
+    case FAKE_TYPE_STREAM_START: return "GstEventStreamStart";
+    case FAKE_TYPE_FLUSH_START: return "GstEventFlushStart";
+    case FAKE_TYPE_FLUSH_STOP: return "GstEventFlushStop";
+    case FAKE_TYPE_SEGMENT: return "GstEventSegment";
+    case FAKE_TYPE_EOS: return "GstEventEos";
+    case FAKE_TYPE_TAG: return "GstEventTag";
+    case FAKE_TYPE_LATENCY: return "GstEventLatency";
+    case FAKE_TYPE_RECONFIGURE: return "GstEventReconfigure";
+    case FAKE_TYPE_GAP: return "GstEventGap";
+    case FAKE_TYPE_QOS: return "GstEventQos";
+    case FAKE_TYPE_SEEK: return "GstEventSeek";
+    case FAKE_TYPE_NAVIGATION: return "GstEventNavigation";
+    case FAKE_TYPE_STEP: return "GstEventStep";
+    case FAKE_TYPE_TOC: return "GstEventToc";
+    case FAKE_TYPE_PROTECTION: return "GstEventProtection";
+    case FAKE_TYPE_STREAM_COLLECTION: return "GstEventStreamCollection";
+    case FAKE_TYPE_SINK_MESSAGE: return "GstEventSinkMessage";
+    case FAKE_TYPE_BUFFER_SIZE: return "GstEventBufferSize";
+    case FAKE_TYPE_CUSTOM_DOWNSTREAM: return "GstEventCustomDownstream";
+    case FAKE_TYPE_CUSTOM_UPSTREAM: return "GstEventCustomUpstream";
+    case FAKE_TYPE_CUSTOM_DOWNSTREAM_OMP: return "GstEventCustomDownstreamOmp";
+    case FAKE_TYPE_CUSTOM_BOTH: return "GstEventCustomBoth";
+    case FAKE_TYPE_CUSTOM_BOTH_OMP: return "GstEventCustomBothOmp";
+    case FAKE_TYPE_VENDOR_PRIVATE:
+      return "GstEventLgPrivateVendorSpecificVeryLongClassNameExceedingSixtyFourCharsLimit";
+    case FAKE_TYPE_NO_NAME: default: return 0;
+  }
 }
 static GstCaps *fake_caps_from_string(const char *caps) { assert(!strcmp(caps, PCMHD_CAPS)); return &carrier_caps; }
 static GstStructure *fake_caps_get_structure(const GstCaps *caps, unsigned int index) { return index == 0 ? caps->structure : 0; }
@@ -291,6 +352,9 @@ void *__wrap_dlsym(void *handle, const char *name) {
   /* Not a probe symbol: the create wrapper needs the factory name even when probes are missing. */
   SYM("gst_object_get_name", fake_object_get_name);
   SYM("g_free", fake_g_free);
+  /* Mandatory for event classification: no gst_event_has_name() fake on purpose. */
+  if (!strcmp(name, "g_type_name")) return type_name_missing ? 0 : (void *)fake_g_type_name;
+  if (!strcmp(name, "gst_event_has_name")) return 0;
   /* GLib exposes G_TYPE_INSTANCE_GET_CLASS as a macro, not an exported function. */
   if (!strcmp(name, "g_type_instance_get_class")) return 0;
   if (probe_symbols_missing) return 0;
@@ -303,7 +367,6 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
-  SYM("gst_event_has_name", fake_event_has_name);
   SYM("gst_caps_from_string", fake_caps_from_string);
   SYM("gst_caps_get_structure", fake_caps_get_structure);
   SYM("gst_structure_get_name", fake_structure_get_name);
@@ -357,7 +420,7 @@ static void reset(void) {
   add_probe_calls = 0;
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
-  make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
+  make_missing = create_missing = probe_symbols_missing = type_name_missing = add_probe_fail = 0;
   property_ready_on_caps = 0;
   caps_in_progress = 0;
   pad_get_parent_missing = 0;
@@ -379,9 +442,9 @@ static int install_for_test(void) {
   return 0;
 }
 
-static int invoke_event_name(const char *name, GstStructure *st) {
+static int invoke_event_type(GType type, GstStructure *st) {
   GstCaps caps = { st };
-  GstEvent event = { name, &caps };
+  GstEvent event = { type, &caps };
   FakeProbeInfo info = { &event };
   assert(probe_pad && probe_pad->callback);
   caps_in_progress = 1;
@@ -391,7 +454,7 @@ static int invoke_event_name(const char *name, GstStructure *st) {
 }
 
 static int invoke_caps(GstStructure *st) {
-  return invoke_event_name("caps", st);
+  return invoke_event_type(FAKE_TYPE_CAPS, st);
 }
 
 static int count_needles(const char *blob, const char *needle) {
@@ -611,31 +674,31 @@ static void test_event_log_counts_and_probe_timing(void) {
   assert(strstr(hook_log_blob, "probe installed at"));
   nj_pcmhd_event_counts(&e0, &c0, &s0, &f0);
 
-  invoke_event_name("stream-start", &carrier_structure);
-  invoke_event_name("flush-start", &carrier_structure);
-  invoke_event_name("flush-stop", &carrier_structure);
+  invoke_event_type(FAKE_TYPE_STREAM_START, &carrier_structure);
+  invoke_event_type(FAKE_TYPE_FLUSH_START, &carrier_structure);
+  invoke_event_type(FAKE_TYPE_FLUSH_STOP, &carrier_structure);
   GstStructure complete;
   base_caps(&complete, 1);
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
-  invoke_event_name("segment", &carrier_structure);
-  invoke_event_name("eos", &carrier_structure);
-  invoke_event_name("something-else", &carrier_structure);
+  invoke_event_type(FAKE_TYPE_SEGMENT, &carrier_structure);
+  invoke_event_type(FAKE_TYPE_EOS, &carrier_structure);
+  invoke_event_type(FAKE_TYPE_NO_NAME, &carrier_structure);
 
   uint64_t e1, c1, s1, f1;
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
   assert(e1 == e0 + 7 && c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=caps"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=stream-start"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-start"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-stop"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=segment"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=eos"));
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=other"));
-  assert(!strstr(hook_log_blob, "type=unknown")); /* the GType accessor bug */
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=caps gtype=GstEventCaps"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=stream-start gtype=GstEventStreamStart"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-start gtype=GstEventFlushStart"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-stop gtype=GstEventFlushStop"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=segment gtype=GstEventSegment"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=eos gtype=GstEventEos"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=other gtype=?"));
+  assert(!strstr(hook_log_blob, "type=unknown")); /* the old GType-function bug */
 
   /* Bounded sequence: 64 type lines, then exactly one suppression line. */
   for (int i = 0; i < 70; i++)
-    invoke_event_name("stream-start", &carrier_structure);
+    invoke_event_type(FAKE_TYPE_STREAM_START, &carrier_structure);
   assert(count_needles(hook_log_blob, "EVENT session=1 pad=sink type=") == PCMHD_EVENT_LOG_CAP);
   assert(count_needles(hook_log_blob, "suppressed after 64 events") == 1);
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
@@ -674,43 +737,76 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
   }
 }
 
-static void test_all_standard_event_names_and_unknown_label(void) {
-  /* Every name the hook asks gst_event_has_name() about must produce its own EVENT label.
-   * The fake compares event->name exactly, so a name absent from this list would go unnoticed. */
-  static const char *const names[] = {
-    "caps", "stream-start", "segment", "eos", "stream-collection",
-    "flush-start", "flush-stop", "tag", "latency", "reconfigure", "gap", "qos",
-    "seek", "navigation", "buffersize", "sink-message", "step", "toc", "protection",
-    "custom-downstream", "custom-upstream", "custom-both", "custom-downstream-oob",
-    "custom-downstream-sticky", "custom-both-oob", "custom-downstream-omp",
-    "custom-inband", "select-streams", "segment-done", "toc-select",
-    "stream-group-done", "instant-rate-change", "instant-rate-sync-time",
+static void test_gtype_classification_and_log(void) {
+  /* Every concrete class the hook maps must produce its stable label and keep its raw class name. */
+  struct FakeEventClass { GType type; const char *cls; const char *label; };
+  static const struct FakeEventClass classes[] = {
+    { FAKE_TYPE_CAPS, "GstEventCaps", "caps" },
+    { FAKE_TYPE_STREAM_START, "GstEventStreamStart", "stream-start" },
+    { FAKE_TYPE_FLUSH_START, "GstEventFlushStart", "flush-start" },
+    { FAKE_TYPE_FLUSH_STOP, "GstEventFlushStop", "flush-stop" },
+    { FAKE_TYPE_SEGMENT, "GstEventSegment", "segment" },
+    { FAKE_TYPE_EOS, "GstEventEos", "eos" },
+    { FAKE_TYPE_TAG, "GstEventTag", "tag" },
+    { FAKE_TYPE_LATENCY, "GstEventLatency", "latency" },
+    { FAKE_TYPE_RECONFIGURE, "GstEventReconfigure", "reconfigure" },
+    { FAKE_TYPE_GAP, "GstEventGap", "gap" },
+    { FAKE_TYPE_QOS, "GstEventQos", "qos" },
+    { FAKE_TYPE_SEEK, "GstEventSeek", "seek" },
+    { FAKE_TYPE_NAVIGATION, "GstEventNavigation", "navigation" },
+    { FAKE_TYPE_STEP, "GstEventStep", "step" },
+    { FAKE_TYPE_TOC, "GstEventToc", "toc" },
+    { FAKE_TYPE_PROTECTION, "GstEventProtection", "protection" },
+    { FAKE_TYPE_STREAM_COLLECTION, "GstEventStreamCollection", "stream-collection" },
+    { FAKE_TYPE_SINK_MESSAGE, "GstEventSinkMessage", "sink-message" },
+    { FAKE_TYPE_BUFFER_SIZE, "GstEventBufferSize", "buffersize" },
+    { FAKE_TYPE_CUSTOM_DOWNSTREAM, "GstEventCustomDownstream", "custom-downstream" },
+    { FAKE_TYPE_CUSTOM_UPSTREAM, "GstEventCustomUpstream", "custom-upstream" },
+    { FAKE_TYPE_CUSTOM_DOWNSTREAM_OMP, "GstEventCustomDownstreamOmp", "custom-downstream-omp" },
+    { FAKE_TYPE_CUSTOM_BOTH, "GstEventCustomBoth", "custom-both" },
+    { FAKE_TYPE_CUSTOM_BOTH_OMP, "GstEventCustomBothOmp", "custom-both-omp" },
   };
   reset();
   install_for_test();
   uint64_t e0, c0, s0, f0;
   nj_pcmhd_event_counts(&e0, &c0, &s0, &f0);
 
-  for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+  for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
     hook_log_blob[0] = 0;
-    assert(invoke_event_name(names[i], &carrier_structure) == PCMHD_PROBE_OK);
-    char expected[160];
-    snprintf(expected, sizeof(expected), "EVENT session=1 pad=sink type=%s", names[i]);
+    assert(invoke_event_type(classes[i].type, &carrier_structure) == PCMHD_PROBE_OK);
+    char expected[192];
+    snprintf(expected, sizeof(expected), "EVENT session=1 pad=sink type=%s gtype=%s t=",
+             classes[i].label, classes[i].cls);
     if (!strstr(hook_log_blob, expected))
-      fprintf(stderr, "missing event label: %s\nlog: %s\n", expected, hook_log_blob);
+      fprintf(stderr, "missing gtype label: %s\nlog: %s\n", expected, hook_log_blob);
     assert(strstr(hook_log_blob, expected));
   }
 
-  /* A private/vendor event name is deliberately not guessed: it stays "other". */
+  /* Unknown LG-private class: stable label "other", raw class name truncated to 64 chars. */
   hook_log_blob[0] = 0;
-  assert(invoke_event_name("lg-private-event", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=other"));
+  assert(invoke_event_type(FAKE_TYPE_VENDOR_PRIVATE, &carrier_structure) == PCMHD_PROBE_OK);
+  assert(strstr(hook_log_blob,
+                "pad=sink type=other gtype=GstEventLgPrivateVendorSpecificVeryLongClassNameExceedingSixtyFo t="));
+  assert(!strstr(hook_log_blob, "CharsLimit")); /* the part past 64 characters is gone */
+
+  /* g_type_name() returning NULL logs gtype=? and still classifies "other". */
+  hook_log_blob[0] = 0;
+  assert(invoke_event_type(FAKE_TYPE_NO_NAME, &carrier_structure) == PCMHD_PROBE_OK);
+  assert(strstr(hook_log_blob, "pad=sink type=other gtype=? t="));
 
   uint64_t e1, c1, s1, f1;
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
-  assert(e1 == e0 + sizeof(names) / sizeof(names[0]) + 1);
-  assert(c1 == c0 + 1 && s1 == s0 && f1 == f0); /* one "caps" in names, no start/flush */
+  assert(e1 == e0 + sizeof(classes) / sizeof(classes[0]) + 2);
+  assert(c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
   nj_pcmhd_disarm();
+
+  /* g_type_name is mandatory, like the GObject property accessors. */
+  reset();
+  armed = 1;
+  type_name_missing = 1;
+  assert(gst_element_factory_make("audiosink", 0));
+  assert(refused_calls == 1 && armed == 0 && !probe_pad);
+  assert(strstr(hook_log_blob, "NOT ARMED: libgobject has no g_type_name"));
 }
 
 int main(void) {
@@ -723,7 +819,7 @@ int main(void) {
   test_missing_property_and_unexpected_caps_refuse_feed();
   test_multi_ch_is_set_on_caps_not_at_creation();
   test_event_log_counts_and_probe_timing();
-  test_all_standard_event_names_and_unknown_label();
+  test_gtype_classification_and_log();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }
