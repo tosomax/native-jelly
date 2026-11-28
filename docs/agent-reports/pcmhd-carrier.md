@@ -244,7 +244,8 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
   campi data;
 - `replacement carrier CAPS accepted downstream (send_event=1); original dropped`;
-- `session=N appsrc found: probe … on src pad` e, una volta per sessione,
+- `session=N appsrc <nome-elemento> found: probe … on src pad` per ogni appsrc osservato
+  (es. `audio-app-es` e `video-app-es`) e, una volta per sessione,
   `session=N appsrc capsflex rate=<vecchio>->192000 channels=8`; su rifiuto del push,
   `session=N appsrc caps rewrite refused; original preserved`;
 - oppure `REFUSED ... pcm-multi-ch not true on CAPS` (con evento originale preservato).
@@ -593,3 +594,28 @@ I simboli `gst_pad_push_event`, `gst_event_has_name`, `gst_caps_from_string` e
 `PCMHD_CAPS`, la validazione 192 kHz/8ch del sink, la maschera `0x140`, il timeout, il gate armed,
 il divieto di feed prima di `PCMHD_SINK_READY` e il fail-closed restano invariati: la probe sorgente
 non segnala da sé la prontezza del carrier.
+
+### Aggiornamento alla revisione `dts-pcm-src-probe-array`
+
+La pipeline libpf crea **due** appsrc (`video-app-es` e `audio-app-es`, entrambi visibili nel log
+GStreamer), mentre la revisione precedente teneva una sola coppia `src_pad`/`src_probe_id`: una
+seconda installazione avrebbe rimosso la prima e avremmo potuto osservare l'appsrc video invece di
+quello audio.
+
+La hook ora mantiene un piccolo array `src_probes[PCMHD_SRC_PROBES_MAX]` (4) di coppie
+`{pad, id}` con conteggio:
+
+- l'installazione è una **append**; reinstallando lo stesso pad viene rimossa solo quella voce
+  (confronto del puntatore), senza duplicati;
+- se la tabella è piena viene scritto `appsrc source probe table full (4); no probe installed` e
+  non si installa nulla, così nessuna delle sonde esistenti viene sacrificata;
+- `nj_pcmhd_disarm()` rimuove e azzera **tutte** le voci, loggando il numero rimosso;
+- la riga di installazione riporta il nome dell'elemento ottenuto con `gst_object_get_name`
+  (simbolo opzionale già gestito con controllo NULL), per esempio
+  `session=2 appsrc audio-app-es found: probe 1001 on src pad`: il prossimo test TV dirà
+  esattamente quali appsrc sono sotto osservazione.
+
+La logica di `on_src_event()` è invariata (solo CAPS audio S16LE/interleaved/8ch con rate diverso
+da 192000, push con guard anti-ricorsione, DROP su successo) e il log `appsrc capsflex …` resta una
+volta per sessione tramite il contatore atomico esistente. Nessuna modifica al percorso del sink,
+`PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed, fail-closed o divieto di feed.

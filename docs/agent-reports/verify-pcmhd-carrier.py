@@ -278,8 +278,19 @@ check('appsrc src probe uses gst_pad_push_event, mask 0x40 and a recursion guard
       and 'static __thread int in_src_rewrite;' in hook
       and 's.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,' in hook
       and 'static int on_src_event(GstPad *pad, void *info, void *user)' in hook
-      and hook.count('install_src_probe_locked(element, session);') >= 2
-      and 's.remove_probe(src_pad, src_probe_id)' in hook)
+      and hook.count('install_src_probe_locked(element, session);') >= 2)
+check('multiple appsrc pads keep separate probes, named in the log, and disarm clears all',
+      '#define PCMHD_SRC_PROBES_MAX 4' in hook
+      and 'static struct src_probe src_probes[PCMHD_SRC_PROBES_MAX];' in hook
+      and 'if (src_probes[i].pad == pad)' in hook
+      and 'src_probes_count >= PCMHD_SRC_PROBES_MAX' in hook
+      and 'appsrc source probe table full' in hook
+      and 'appsrc %s found: probe %lu on src pad' in hook
+      and 's.object_get_name ? s.object_get_name(element) : 0' in hook
+      and 'unsigned removed = src_probes_count;' in hook
+      and 'test_two_appsrc_probes_are_kept' in harness
+      and '"audio-app-es", "video-app-es"' in harness
+      and 'assert(src_probes_count == PCMHD_SRC_PROBES_MAX)' in harness)
 check('appsrc rewrite forces 192000/8ch with DROP and preserves the original on refusal',
       all(needle in hook for needle in (
           'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'int ok = s.push_event(pad, sent);',
@@ -293,9 +304,10 @@ check('appsrc rewrite forces 192000/8ch with DROP and preserves the original on 
 check('harness covers appsrc rewrite, refusal, untouched caps, both factories and disarm',
       'test_appsrc_caps_rewrite' in harness
       and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
-      and 'assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP)' in harness
+      and 'assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP)' in harness
       and 'assert(src_push_calls == 0)' in harness
-      and 'gst_element_factory_create(&appsrc_factory, 0)' in harness)
+      and 'gst_element_factory_create(&appsrc_factory, 0)' in harness
+      and 'assert(src_probes_count == 0 && appsrc_element.pad.probes == 0)' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

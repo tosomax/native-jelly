@@ -86,7 +86,18 @@ typedef struct FakeProbeInfo {
 
 static GstElement element;
 static GstElement replacement_element;
-static GstElement appsrc_element;
+/* libpf creates two appsrc elements; the array also lets the harness fill/overflow the probe table.
+ * The first two names are the ones seen in the TV GStreamer log. */
+#define FAKE_APPSRC_COUNT 8
+static GstElement appsrc_elements[FAKE_APPSRC_COUNT];
+#define appsrc_element appsrc_elements[0]
+#define appsrc_video_element appsrc_elements[1]
+static const char *const appsrc_names[FAKE_APPSRC_COUNT] = {
+  "audio-app-es", "video-app-es", "appsrc2", "appsrc3",
+  "appsrc4", "appsrc5", "appsrc6", "appsrc7",
+};
+static int appsrc_make_count;
+static int appsrc_create_count;
 static GstStructure carrier_structure;
 static GstCaps carrier_caps;
 static GstEvent replacement_event;
@@ -101,6 +112,7 @@ static int make_calls_create; /* fake real make calls the create wrapper interna
 static int probe_symbols_missing;
 static int add_probe_fail;
 static int add_probe_calls;
+static unsigned long next_probe_id = 1000;
 /* The LG renderer opens after creation: the property only round-trips while a CAPS event runs. */
 static int property_ready_on_caps;
 static int caps_in_progress;
@@ -149,7 +161,7 @@ static GstElement *fake_make(const char *factory, const char *name) {
   if (make_calls_create)
     return gst_element_factory_create(&audiosink_factory, name);
   if (factory && !strcmp(factory, "appsrc"))
-    return &appsrc_element;
+    return &appsrc_elements[appsrc_make_count++ % FAKE_APPSRC_COUNT];
   if (!factory || strcmp(factory, "audiosink"))
     return &replacement_element;
   return make_calls % 2 ? &element : &replacement_element;
@@ -159,7 +171,7 @@ static GstElement *fake_create(GstElementFactory *factory, const char *name) {
   (void)name;
   fake_create_count++;
   if (factory && !strcmp(factory->named.name, "appsrc"))
-    return &appsrc_element;
+    return &appsrc_elements[appsrc_create_count++ % FAKE_APPSRC_COUNT];
   if (!factory || strcmp(factory->named.name, "audiosink"))
     return &replacement_element;
   return fake_create_count % 2 ? &element : &replacement_element;
@@ -196,7 +208,7 @@ static unsigned long fake_add_probe(GstPad *pad, unsigned int mask, int (*callba
     return 0;
   add_probe_calls++;
   pad->probes++;
-  pad->id = 1000 + pad->probes;
+  pad->id = next_probe_id++;
   pad->callback = callback;
   pad->user = user;
   return pad->id;
@@ -405,17 +417,18 @@ static void reset(void) {
   memset(&s, 0, sizeof(s));
   probe_pad = 0;
   probe_id = 0;
-  src_pad = 0;
-  src_probe_id = 0;
+  memset(src_probes, 0, sizeof(src_probes));
+  src_probes_count = 0;
   in_carrier = 0;
   in_src_rewrite = 0;
   memset(&element, 0, sizeof(element));
   memset(&replacement_element, 0, sizeof(replacement_element));
-  memset(&appsrc_element, 0, sizeof(appsrc_element));
+  memset(appsrc_elements, 0, sizeof(appsrc_elements));
   element.has_property = replacement_element.has_property = 1;
   element.name = "lgaudiorender0";
   replacement_element.name = "lgaudiorender1";
-  appsrc_element.name = "audio-app-es";
+  for (unsigned i = 0; i < FAKE_APPSRC_COUNT; i++)
+    appsrc_elements[i].name = appsrc_names[i];
   base_caps(&carrier_structure, 1);
   carrier_caps.structure = &carrier_structure;
   memset(&replacement_event, 0, sizeof(replacement_event));
@@ -423,8 +436,11 @@ static void reset(void) {
   session = 1;
   ready_calls = refused_calls = make_calls = 0;
   fake_create_count = 0;
+  appsrc_make_count = 0;
+  appsrc_create_count = 0;
   make_calls_create = 0;
   add_probe_calls = 0;
+  next_probe_id = 1000;
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
   make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
@@ -479,21 +495,29 @@ static int install_appsrc_for_test(void) {
   GstElement *made = gst_element_factory_make("appsrc", 0);
   assert(made == &appsrc_element);
   assert(make_calls == 1);
-  assert(src_pad && src_probe_id && src_pad->probes == 1 && src_pad->named.refs == 1);
+  assert(src_probes_count == 1 && src_probes[0].pad && src_probes[0].id);
+  assert(src_probes[0].pad->probes == 1 && src_probes[0].pad->named.refs == 1);
   assert(!probe_pad); /* the appsrc path must not install a sink probe */
   return 0;
 }
 
-static int invoke_src_event(const char *structure_name, GstStructure *st) {
+static int invoke_src_event(GstPad *pad, const char *structure_name, GstStructure *st) {
   GstStructure structure;
   memset(&structure, 0, sizeof(structure));
   structure.name = structure_name;
   GstCaps caps = { st };
   GstEvent event = { structure_name ? &structure : 0, &caps };
   FakeProbeInfo info = { &event };
-  assert(src_pad && src_pad->callback);
-  int got = src_pad->callback(src_pad, &info, src_pad->user);
+  assert(pad && pad->callback);
+  int got = pad->callback(pad, &info, pad->user);
   return got;
+}
+
+static int find_src_probe(GstPad *pad) {
+  for (unsigned i = 0; i < src_probes_count; i++)
+    if (src_probes[i].pad == pad)
+      return (int)i;
+  return -1;
 }
 
 static int count_needles(const char *blob, const char *needle) {
@@ -859,8 +883,8 @@ static void test_appsrc_caps_rewrite(void) {
   install_appsrc_for_test();
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(src_push_calls == 1 && last_push_pad == src_pad && last_pushed_event);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(src_push_calls == 1 && last_push_pad == src_probes[0].pad && last_pushed_event);
   assert(strstr(last_caps_string, "rate=(int)192000"));
   assert(strstr(last_caps_string, "channels=(int)8"));
   assert(strstr(last_caps_string, "channel-mask=(bitmask)0xc3f"));
@@ -868,11 +892,11 @@ static void test_appsrc_caps_rewrite(void) {
   assert(ready_calls == 0 && refused_calls == 0); /* no sink handshake/feed change */
 
   /* A second CAPS still rewrites but the diagnostic line is once per session. */
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(src_push_calls == 2); /* the nested re-entry did NOT push a third event */
   assert(count_needles(hook_log_blob, "appsrc capsflex") == 1);
   nj_pcmhd_disarm();
-  assert(!src_pad && src_probe_id == 0 && appsrc_element.pad.probes == 0);
+  assert(src_probes_count == 0 && appsrc_element.pad.probes == 0);
 
   /* A refused push preserves the original event (OK, no DROP). */
   reset();
@@ -880,7 +904,7 @@ static void test_appsrc_caps_rewrite(void) {
   src_push_result = 0;
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(strstr(hook_log_blob, "appsrc caps rewrite refused; original preserved"));
   nj_pcmhd_disarm();
 
@@ -890,7 +914,7 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.name = "video/x-raw";
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(src_push_calls == 0);
 
   reset();
@@ -898,14 +922,14 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.channels = 6;
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(src_push_calls == 0);
 
   reset();
   install_appsrc_for_test();
   base_caps(&st, 1);
   st.rate = 192000;
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(src_push_calls == 0);
   nj_pcmhd_disarm();
 
@@ -915,7 +939,7 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.channel_mask = 0;
-  assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(!strstr(last_caps_string, "channel-mask"));
   nj_pcmhd_disarm();
 
@@ -923,9 +947,60 @@ static void test_appsrc_caps_rewrite(void) {
   reset();
   armed = 1;
   assert(gst_element_factory_create(&appsrc_factory, 0) == &appsrc_element);
-  assert(src_pad && src_probe_id && appsrc_element.pad.probes == 1);
+  assert(src_probes_count == 1 && src_probes[0].pad == &appsrc_element.pad
+         && appsrc_element.pad.probes == 1);
   nj_pcmhd_disarm();
-  assert(!src_pad && src_probe_id == 0 && appsrc_element.pad.probes == 0);
+  assert(src_probes_count == 0 && appsrc_element.pad.probes == 0);
+}
+
+static void test_two_appsrc_probes_are_kept(void) {
+  GstStructure st;
+  reset();
+  armed = 1;
+
+  /* The two appsrc elements libpf creates must both keep a probe. */
+  assert(gst_element_factory_make("appsrc", 0) == &appsrc_element);
+  assert(gst_element_factory_make("appsrc", 0) == &appsrc_video_element);
+  assert(src_probes_count == 2);
+  assert(find_src_probe(&appsrc_element.pad) == 0);
+  assert(find_src_probe(&appsrc_video_element.pad) == 1);
+  assert(appsrc_element.pad.probes == 1 && appsrc_video_element.pad.probes == 1);
+  assert(strstr(hook_log_blob, "appsrc audio-app-es found: probe"));
+  assert(strstr(hook_log_blob, "appsrc video-app-es found: probe"));
+
+  /* Reinstalling the same pad replaces its entry, never duplicates it. */
+  unsigned long audio_id = src_probes[0].id;
+  pthread_mutex_lock(&pcmhd_lock);
+  install_src_probe_locked(&appsrc_element, session);
+  pthread_mutex_unlock(&pcmhd_lock);
+  assert(src_probes_count == 2);
+  int audio_slot = find_src_probe(&appsrc_element.pad);
+  assert(audio_slot >= 0 && src_probes[audio_slot].id != audio_id);
+  assert(appsrc_element.pad.probes == 1);
+  assert(find_src_probe(&appsrc_video_element.pad) >= 0);
+
+  /* Both probes still rewrite their own src pad. */
+  base_caps(&st, 1);
+  st.rate = 44100;
+  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(last_push_pad == &appsrc_element.pad);
+  assert(invoke_src_event(src_probes[find_src_probe(&appsrc_video_element.pad)].pad,
+                          "GstEventCaps", &st) == PCMHD_PROBE_DROP);
+  assert(last_push_pad == &appsrc_video_element.pad);
+
+  /* A fifth distinct appsrc cannot displace the four installed probes. */
+  assert(gst_element_factory_make("appsrc", 0) == &appsrc_elements[2]);
+  assert(gst_element_factory_make("appsrc", 0) == &appsrc_elements[3]);
+  assert(src_probes_count == PCMHD_SRC_PROBES_MAX);
+  assert(gst_element_factory_make("appsrc", 0) == &appsrc_elements[4]);
+  assert(src_probes_count == PCMHD_SRC_PROBES_MAX);
+  assert(strstr(hook_log_blob, "appsrc source probe table full"));
+  assert(appsrc_elements[4].pad.probes == 0 && appsrc_elements[4].pad.named.refs == 0);
+
+  nj_pcmhd_disarm();
+  assert(src_probes_count == 0);
+  for (unsigned i = 0; i < 5; i++)
+    assert(appsrc_elements[i].pad.probes == 0 && appsrc_elements[i].pad.named.refs == 0);
 }
 
 int main(void) {
@@ -940,6 +1015,7 @@ int main(void) {
   test_event_log_counts_and_probe_timing();
   test_structure_name_classification_and_log();
   test_appsrc_caps_rewrite();
+  test_two_appsrc_probes_are_kept();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

@@ -59,6 +59,9 @@ extern void nj_pcmhd_hooks_log(const char *message);
 #define PCMHD_EVENT_PROBE_MASK 0x140u
 /* The appsrc src pad only sees downstream events; no FLUSH bit is needed there. */
 #define PCMHD_SRC_PROBE_MASK 0x40u
+/* libpf creates two appsrc elements (video-app-es and audio-app-es): keep one probe per src pad
+ * instead of letting a second installation remove the first. */
+#define PCMHD_SRC_PROBES_MAX 4
 #define PCMHD_PROBE_OK 0
 #define PCMHD_PROBE_DROP 1
 
@@ -144,9 +147,13 @@ static struct syms s;
 static pthread_mutex_t pcmhd_lock = PTHREAD_MUTEX_INITIALIZER;
 static GstPad *probe_pad;
 static unsigned long probe_id;
-/* One appsrc src-pad probe alongside the sink probe; same ownership rules. */
-static GstPad *src_pad;
-static unsigned long src_probe_id;
+/* One appsrc src-pad probe per element, alongside the sink probe; same ownership rules. */
+struct src_probe {
+  GstPad *pad;
+  unsigned long id;
+};
+static struct src_probe src_probes[PCMHD_SRC_PROBES_MAX];
+static unsigned src_probes_count;
 /* Installation timestamp/session for the disarm line: distinguishes "removed before CAPS". */
 static uint64_t probe_installed_ms;
 static uint64_t probe_session;
@@ -781,33 +788,48 @@ static int on_src_event(GstPad *pad, void *info, void *user) {
   return PCMHD_PROBE_DROP;
 }
 
-/* pcmhd_lock must be held. Same single-reference ownership as the sink probe, on the appsrc "src"
- * pad and with the EVENT_DOWNSTREAM-only mask. */
+/* pcmhd_lock must be held. Each appsrc "src" pad owns one entry; reinstalling the same pad replaces
+ * only that entry. A full table logs and installs nothing rather than dropping an existing probe. */
 static void install_src_probe_locked(GstElement *element, uint64_t session) {
   if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
     return;
-  if (src_pad) {
-    s.remove_probe(src_pad, src_probe_id);
-    s.object_unref(src_pad);
-    src_pad = 0;
-    src_probe_id = 0;
-  }
   GstPad *pad = s.get_static_pad(element, "src");
   if (!pad) {
     sink_log("session=%llu appsrc has no src pad", (unsigned long long)session);
     return;
   }
-  src_pad = pad;
-  src_probe_id = s.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,
-                             (void *)(uintptr_t)session, 0);
-  if (!src_probe_id) {
+  for (unsigned i = 0; i < src_probes_count; i++) {
+    if (src_probes[i].pad == pad) {
+      s.remove_probe(src_probes[i].pad, src_probes[i].id);
+      s.object_unref(src_probes[i].pad);
+      /* Keep the array dense; the slot is reused by the append below. */
+      src_probes[i] = src_probes[--src_probes_count];
+      src_probes[src_probes_count].pad = 0;
+      src_probes[src_probes_count].id = 0;
+      break;
+    }
+  }
+  if (src_probes_count >= PCMHD_SRC_PROBES_MAX) {
     s.object_unref(pad);
-    src_pad = 0;
+    sink_log("session=%llu appsrc source probe table full (%u); no probe installed",
+             (unsigned long long)session, src_probes_count);
+    return;
+  }
+  unsigned long id = s.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,
+                                 (void *)(uintptr_t)session, 0);
+  if (!id) {
+    s.object_unref(pad);
     sink_log("session=%llu appsrc probe installation failed", (unsigned long long)session);
     return;
   }
-  sink_log("session=%llu appsrc found: probe %lu on src pad",
-           (unsigned long long)session, src_probe_id);
+  src_probes[src_probes_count].pad = pad;
+  src_probes[src_probes_count].id = id;
+  src_probes_count++;
+  /* The element name (audio-app-es vs video-app-es) is what the TV run needs to see. */
+  char *name = s.object_get_name ? s.object_get_name(element) : 0;
+  sink_log("session=%llu appsrc %s found: probe %lu on src pad",
+           (unsigned long long)session, name ? name : "?", id);
+  free_name_locked(name);
 }
 
 /* pcmhd_lock must be held. get_static_pad returns one transfer-full reference; it is stored directly
@@ -859,12 +881,17 @@ void nj_pcmhd_disarm(void) {
     sink_log("session=%llu probe removed after %llu ms",
              (unsigned long long)probe_session, (unsigned long long)held_ms);
   }
-  if (src_pad) {
-    s.remove_probe(src_pad, src_probe_id);
-    s.object_unref(src_pad);
-    src_pad = 0;
-    src_probe_id = 0;
-    sink_log("session=%llu appsrc probe removed", (unsigned long long)probe_session);
+  if (src_probes_count) {
+    unsigned removed = src_probes_count;
+    for (unsigned i = 0; i < src_probes_count; i++) {
+      s.remove_probe(src_probes[i].pad, src_probes[i].id);
+      s.object_unref(src_probes[i].pad);
+      src_probes[i].pad = 0;
+      src_probes[i].id = 0;
+    }
+    src_probes_count = 0;
+    sink_log("session=%llu %u appsrc probes removed",
+             (unsigned long long)probe_session, removed);
   }
   reset_counters_locked();
   /* A new generation gets fresh HOOK lines and releases cached GStreamer names. */
