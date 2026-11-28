@@ -244,6 +244,9 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
   campi data;
 - `replacement carrier CAPS accepted downstream (send_event=1); original dropped`;
+- `session=N appsrc found: probe … on src pad` e, una volta per sessione,
+  `session=N appsrc capsflex rate=<vecchio>->192000 channels=8`; su rifiuto del push,
+  `session=N appsrc caps rewrite refused; original preserved`;
 - oppure `REFUSED ... pcm-multi-ch not true on CAPS` (con evento originale preservato).
 
 La riga di accettazione dimostra il ritorno del downstream, non che il parser LG abbia decodificato
@@ -552,3 +555,41 @@ Modifiche minime, senza cambi di comportamento:
 
 Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
 divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed.
+
+### Aggiornamento alla revisione `dts-pcm-appsrc-capsflex`
+
+Il contesto misurato (non un'ipotesi) è che libpf interpreta `pcmInfo.sampleRate` in kHz con una
+tabella che si ferma a 48 kHz: `sampleRate: 192` produce `freq=0` e
+`CustomPipeline::getAudioCaps` adotta il default `rate=44100` (costante `0xac44`). Nessun valore di
+`pcmInfo` può produrre 192000. Sul TV la catena audio negozia S16LE 44100 8ch e `audioresample0` ha
+sink e src entrambi a 44100: riscrivere solo le caps del sink a 192k farebbe convertire il
+resampler e distruggerebbe il bitstream IEC 61937. La soluzione scelta è imporre 192000 alle caps
+sull'appsrc (`audio-app-es`), così tutta la catena negozia 192k.
+
+La verifica locale con GStreamer (27/27 PASS) ha stabilito tre vincoli, tutti rispettati:
+
+1. su un **src pad** `gst_pad_send_event()` fallisce ("sending caps event in wrong direction"):
+   la nuova probe usa `gst_pad_push_event()`, aggiunto come SYM obbligatorio;
+2. `gst_pad_push_event()` rientra nella probe: il guard thread-local `in_src_rewrite` impedisce una
+   seconda riscrittura dell'evento annidato;
+3. senza DROP l'evento originale vince: dopo un push riuscito la probe restituisce
+   `PCMHD_PROBE_DROP`.
+
+Implementazione (solo aggiunta della probe sorgente; il percorso del sink è invariato):
+
+- nuova probe sul pad `src` dell'elemento `appsrc`, con maschera `0x40` (`PCMHD_SRC_PROBE_MASK`,
+  solo EVENT_DOWNSTREAM), installata sia quando l'elemento nasce da `gst_element_factory_make` sia
+  da `gst_element_factory_create`; `src_pad`/`src_probe_id` seguono le stesse regole di proprietà
+  del pad sink e vengono rimossi in `nj_pcmhd_disarm()` e prima di una reinstallazione;
+- `on_src_event()` riconosce la CAPS via `gst_event_has_name(event, "GstEventCaps")`, richiede
+  `audio/x-raw` S16LE interleaved a 8 canali con rate diverso da 192000, costruisce la sostitutiva
+  con `gst_caps_from_string()` (`channel-mask=(bitmask)0x…` solo se il mask originale è non nullo),
+  la invia con `gst_pad_push_event()` e rilascia la caps con `gst_mini_object_unref()`;
+- log una sola volta per sessione: `session=N appsrc capsflex rate=<vecchio>->192000 channels=8`;
+  su push fallito: `session=N appsrc caps rewrite refused; original preserved` e ritorno `OK`.
+
+I simboli `gst_pad_push_event`, `gst_event_has_name`, `gst_caps_from_string` e
+`gst_structure_get_string/int/uint64` sono tutti presenti nella libgstreamer 1.24 del TV.
+`PCMHD_CAPS`, la validazione 192 kHz/8ch del sink, la maschera `0x140`, il timeout, il gate armed,
+il divieto di feed prima di `PCMHD_SINK_READY` e il fail-closed restano invariati: la probe sorgente
+non segnala da sé la prontezza del carrier.

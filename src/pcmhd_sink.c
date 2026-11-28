@@ -57,6 +57,8 @@ extern void nj_pcmhd_hooks_log(const char *message);
   "data-channels=(int)8, data-bps=(int)16"
 /* Public GstPadProbeType EVENT_DOWNSTREAM|EVENT_FLUSH and GstPadProbeReturn OK/DROP. */
 #define PCMHD_EVENT_PROBE_MASK 0x140u
+/* The appsrc src pad only sees downstream events; no FLUSH bit is needed there. */
+#define PCMHD_SRC_PROBE_MASK 0x40u
 #define PCMHD_PROBE_OK 0
 #define PCMHD_PROBE_DROP 1
 
@@ -83,6 +85,7 @@ typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
+typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -117,6 +120,7 @@ struct syms {
   add_probe_fn add_probe;
   remove_probe_fn remove_probe;
   send_event_fn send_event;
+  pad_push_event_fn push_event;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -140,10 +144,15 @@ static struct syms s;
 static pthread_mutex_t pcmhd_lock = PTHREAD_MUTEX_INITIALIZER;
 static GstPad *probe_pad;
 static unsigned long probe_id;
+/* One appsrc src-pad probe alongside the sink probe; same ownership rules. */
+static GstPad *src_pad;
+static unsigned long src_probe_id;
 /* Installation timestamp/session for the disarm line: distinguishes "removed before CAPS". */
 static uint64_t probe_installed_ms;
 static uint64_t probe_session;
 static __thread int in_carrier;
+/* gst_pad_push_event() re-enters the same probe; this guard stops the nested CAPS rewriting itself. */
+static __thread int in_src_rewrite;
 /* Real gst_element_factory_make may implement itself by calling gst_element_factory_create. Such a
  * nested create is an implementation detail of MAKE, not a libpf callsite: it must be forwarded
  * without counting, logging or installing a second probe. */
@@ -154,6 +163,8 @@ static _Atomic unsigned told_rewrite;
 static _Atomic unsigned told_refused;
 /* The CAPS-time parent name is logged once per installation, not once per event. */
 static _Atomic unsigned told_parent;
+/* The appsrc capsflex line is also once per installation. */
+static _Atomic unsigned told_appsrc;
 /* Entry counts are deliberately process-lifetime: the Rust refusal line must be able to say the
  * wrappers were NEVER entered even when every log file is missing. */
 static _Atomic uint64_t make_calls_total;
@@ -369,6 +380,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_rewrite, 0, memory_order_relaxed);
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
   atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_appsrc, 0, memory_order_relaxed);
   event_log_session = 0;
   event_log_lines = 0;
   event_log_suppressed = 0;
@@ -472,6 +484,8 @@ static int resolve_probe_locked(void) {
   SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
+  /* On a src pad gst_pad_send_event() fails ("wrong direction"); push is the public counterpart. */
+  SYM(push_event, "gst_pad_push_event");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -694,6 +708,108 @@ static int on_event(GstPad *pad, void *info, void *user) {
   return PCMHD_PROBE_DROP;
 }
 
+/* appsrc src pad: force the whole audio chain to negotiate 192 kHz. libpf's pcmInfo.sampleRate is
+ * interpreted in kHz with a table stopping at 48, so the Load can never declare 192000; rewriting
+ * only the sink CAPS would make audioresample0 convert and destroy the IEC 61937 bitstream.
+ * gst_pad_push_event() is required here (send_event fails on a src pad) and re-enters this probe,
+ * hence the thread-local guard. A successful push is followed by DROP so the original 44100 CAPS
+ * cannot win. Nothing here signals sink readiness or relaxes the carrier validation. */
+static int on_src_event(GstPad *pad, void *info, void *user) {
+  uint64_t session = (uint64_t)(uintptr_t)user;
+  if (in_src_rewrite)
+    return PCMHD_PROBE_OK;
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return PCMHD_PROBE_OK;
+  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.push_event)
+    return PCMHD_PROBE_OK;
+  GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
+  if (!event || !s.event_has_name(event, "GstEventCaps"))
+    return PCMHD_PROBE_OK;
+  GstCaps *caps = 0;
+  s.event_parse_caps(event, &caps);
+  if (!caps)
+    return PCMHD_PROBE_OK;
+  GstStructure *st = s.caps_get_structure(caps, 0);
+  if (!st)
+    return PCMHD_PROBE_OK;
+  const char *format = s.structure_get_string(st, "format");
+  const char *layout = s.structure_get_string(st, "layout");
+  int rate = 0, channels = 0;
+  uint64_t mask = 0;
+  if (!format || strcmp(format, "S16LE") || !layout || strcmp(layout, "interleaved"))
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "channels", &channels) || channels != 8)
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "rate", &rate) || rate == 192000)
+    return PCMHD_PROBE_OK;
+  s.structure_get_uint64(st, "channel-mask", &mask);
+
+  char text[256];
+  if (mask)
+    snprintf(text, sizeof(text),
+             "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, "
+             "rate=(int)192000, channels=(int)8, channel-mask=(bitmask)0x%llx",
+             (unsigned long long)mask);
+  else
+    snprintf(text, sizeof(text),
+             "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, "
+             "rate=(int)192000, channels=(int)8");
+  GstCaps *replacement = s.caps_from_string(text);
+  if (!replacement) {
+    sink_log("session=%llu appsrc caps_from_string refused; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  GstEvent *sent = s.event_new_caps(replacement);
+  s.mini_object_unref(replacement);
+  if (!sent) {
+    sink_log("session=%llu appsrc event_new_caps failed; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  in_src_rewrite = 1;
+  int ok = s.push_event(pad, sent);
+  in_src_rewrite = 0;
+  if (!ok) {
+    sink_log("session=%llu appsrc caps rewrite refused; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  if (atomic_fetch_add_explicit(&told_appsrc, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu appsrc capsflex rate=%d->192000 channels=8",
+             (unsigned long long)session, rate);
+  return PCMHD_PROBE_DROP;
+}
+
+/* pcmhd_lock must be held. Same single-reference ownership as the sink probe, on the appsrc "src"
+ * pad and with the EVENT_DOWNSTREAM-only mask. */
+static void install_src_probe_locked(GstElement *element, uint64_t session) {
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return;
+  if (src_pad) {
+    s.remove_probe(src_pad, src_probe_id);
+    s.object_unref(src_pad);
+    src_pad = 0;
+    src_probe_id = 0;
+  }
+  GstPad *pad = s.get_static_pad(element, "src");
+  if (!pad) {
+    sink_log("session=%llu appsrc has no src pad", (unsigned long long)session);
+    return;
+  }
+  src_pad = pad;
+  src_probe_id = s.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,
+                             (void *)(uintptr_t)session, 0);
+  if (!src_probe_id) {
+    s.object_unref(pad);
+    src_pad = 0;
+    sink_log("session=%llu appsrc probe installation failed", (unsigned long long)session);
+    return;
+  }
+  sink_log("session=%llu appsrc found: probe %lu on src pad",
+           (unsigned long long)session, src_probe_id);
+}
+
 /* pcmhd_lock must be held. get_static_pad returns one transfer-full reference; it is stored directly
  * and released exactly once on replacement, add_probe failure, or disarm. */
 static void install_locked(GstElement *sink, uint64_t session) {
@@ -743,6 +859,13 @@ void nj_pcmhd_disarm(void) {
     sink_log("session=%llu probe removed after %llu ms",
              (unsigned long long)probe_session, (unsigned long long)held_ms);
   }
+  if (src_pad) {
+    s.remove_probe(src_pad, src_probe_id);
+    s.object_unref(src_pad);
+    src_pad = 0;
+    src_probe_id = 0;
+    sink_log("session=%llu appsrc probe removed", (unsigned long long)probe_session);
+  }
   reset_counters_locked();
   /* A new generation gets fresh HOOK lines and releases cached GStreamer names. */
   clear_hook_log_locked(&make_logged);
@@ -756,6 +879,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   int probe_ready = 0;
   int armed = nj_pcmhd_armed_load();
   int audiosink = factory_name && !strcmp(factory_name, "audiosink");
+  int appsrc = factory_name && !strcmp(factory_name, "appsrc");
 
   atomic_fetch_add_explicit(&make_calls_total, 1, memory_order_relaxed);
   pthread_mutex_lock(&pcmhd_lock);
@@ -763,7 +887,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
                           armed, session, &make_logged);
   int make_ready = resolve_make_locked();
   make = s.make;
-  if (make_ready && armed && audiosink)
+  if (make_ready && armed && (audiosink || appsrc))
     probe_ready = resolve_probe_locked();
   pthread_mutex_unlock(&pcmhd_lock);
 
@@ -774,7 +898,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
       sink_log("NOT ARMED: real gst_element_factory_make unavailable");
     return 0;
   }
-  if (armed && audiosink && !probe_ready)
+  if (armed && (audiosink || appsrc) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory still forwarded");
 
   /* Guard ONLY the real call: a create it invokes internally must not masquerade as a libpf
@@ -783,9 +907,13 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   in_real_make = 1;
   GstElement *element = make(factory_name, name);
   in_real_make = previous;
-  if (element && nj_pcmhd_armed_load() && audiosink && session == nj_pcmhd_session_load()) {
+  if (element && nj_pcmhd_armed_load() && (audiosink || appsrc)
+      && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
-    install_locked(element, session);
+    if (audiosink)
+      install_locked(element, session);
+    if (appsrc)
+      install_src_probe_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;
@@ -800,6 +928,7 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   int probe_ready = 0;
   int armed = nj_pcmhd_armed_load();
   int audiosink = 0;
+  int appsrc = 0;
 
   /* The real make may call create internally. That nested call is an implementation detail of
    * make, not a libpf callsite: resolve and forward it, but do not count it, log it, or install
@@ -825,7 +954,8 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   int create_ready = resolve_create_locked();
   create = s.create;
   audiosink = factory_name && !strcmp(factory_name, "audiosink");
-  if (create_ready && armed && audiosink)
+  appsrc = factory_name && !strcmp(factory_name, "appsrc");
+  if (create_ready && armed && (audiosink || appsrc))
     probe_ready = resolve_probe_locked();
   if (fresh_name && !adopted)
     free_name_locked(fresh_name);
@@ -836,13 +966,17 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
       sink_log("NOT ARMED: real gst_element_factory_create unavailable");
     return 0;
   }
-  if (armed && audiosink && !probe_ready)
+  if (armed && (audiosink || appsrc) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory_create still forwarded");
 
   GstElement *element = create(factory, name);
-  if (element && nj_pcmhd_armed_load() && audiosink && session == nj_pcmhd_session_load()) {
+  if (element && nj_pcmhd_armed_load() && (audiosink || appsrc)
+      && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
-    install_locked(element, session);
+    if (audiosink)
+      install_locked(element, session);
+    if (appsrc)
+      install_src_probe_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;

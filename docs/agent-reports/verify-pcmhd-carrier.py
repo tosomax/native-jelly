@@ -272,6 +272,30 @@ check('harness exercises structure names, st= lines, vendor names and no-structu
       and 'GstEventLgPrivateVendorSpecificEvent' in harness
       and '"pad=sink type=other st=? t="' in harness
       and 'struct GstEvent {\n  GstStructure *structure;' in harness)
+check('appsrc src probe uses gst_pad_push_event, mask 0x40 and a recursion guard',
+      'SYM(push_event, "gst_pad_push_event")' in hook
+      and '#define PCMHD_SRC_PROBE_MASK 0x40u' in hook
+      and 'static __thread int in_src_rewrite;' in hook
+      and 's.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,' in hook
+      and 'static int on_src_event(GstPad *pad, void *info, void *user)' in hook
+      and hook.count('install_src_probe_locked(element, session);') >= 2
+      and 's.remove_probe(src_pad, src_probe_id)' in hook)
+check('appsrc rewrite forces 192000/8ch with DROP and preserves the original on refusal',
+      all(needle in hook for needle in (
+          'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'int ok = s.push_event(pad, sent);',
+          'in_src_rewrite = 0;', 'return PCMHD_PROBE_DROP;',
+          's.event_has_name(event, "GstEventCaps")', 'strcmp(format, "S16LE")',
+          'strcmp(layout, "interleaved")', 'channels != 8', 'rate == 192000',
+          'channel-mask=(bitmask)0x%llx', 's.caps_from_string(text)',
+          's.mini_object_unref(replacement)',
+          'appsrc capsflex rate=%d->192000 channels=8',
+          'appsrc caps rewrite refused; original preserved')))
+check('harness covers appsrc rewrite, refusal, untouched caps, both factories and disarm',
+      'test_appsrc_caps_rewrite' in harness
+      and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
+      and 'assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP)' in harness
+      and 'assert(src_push_calls == 0)' in harness
+      and 'gst_element_factory_create(&appsrc_factory, 0)' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

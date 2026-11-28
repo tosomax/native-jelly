@@ -294,6 +294,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("s.event_has_name", hook)
         self.assertIn('SYM(event_has_name, "gst_event_has_name")', hook)
         self.assertIn('SYM(event_get_structure, "gst_event_get_structure")', hook)
+        self.assertIn('SYM(push_event, "gst_pad_push_event")', hook)
+        self.assertIn("typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);", hook)
+        self.assertIn("#define PCMHD_SRC_PROBE_MASK 0x40u", hook)
+        self.assertIn("static __thread int in_src_rewrite;", hook)
         self.assertNotIn('dlsym(gst, "gst_event_get_type")', hook)
         self.assertNotIn('dlsym(gst, "gst_event_type_get_name")', hook)
         self.assertNotIn('dlsym(gobj, "g_type_name")', hook)
@@ -342,6 +346,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn('session=1 pcm-multi-ch before=0', harness)
         self.assertIn('session=1 caps parent=lgaudiorender0', harness)
         self.assertIn('element.name = "lgaudiorender0"', harness)
+        self.assertIn("static int fake_pad_push_event(GstPad *pad, GstEvent *event)", harness)
+        self.assertIn('static GstElementFactory appsrc_factory', harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
@@ -499,6 +505,52 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("static int fake_event_has_name(const GstEvent *event, const char *name)", harness)
         self.assertIn("static const GstStructure *fake_event_get_structure(GstEvent *event)", harness)
         self.assertIn('"pad=sink type=other st=? t="', harness)
+
+    def test_appsrc_capsflex_probe_rewrites_at_the_source(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        # Source probe: EVENT_DOWNSTREAM only, one pad/id pair, installed by BOTH factories.
+        self.assertIn("static GstPad *src_pad;", hook)
+        self.assertIn("static unsigned long src_probe_id;", hook)
+        self.assertIn("static int on_src_event(GstPad *pad, void *info, void *user)", hook)
+        self.assertIn("static void install_src_probe_locked(GstElement *element, uint64_t session)", hook)
+        self.assertIn("s.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,", hook)
+        self.assertGreaterEqual(hook.count("install_src_probe_locked(element, session);"), 2)
+        self.assertIn("if (src_pad) {\n    s.remove_probe(src_pad, src_probe_id);", hook)
+        # The rewrite uses push (send fails on a src pad), a thread-local guard, and DROP.
+        start = hook.index("static int on_src_event(")
+        end = hook.index("/* pcmhd_lock must be held. Same single-reference ownership", start)
+        body = hook[start:end]
+        self.assertIn("if (in_src_rewrite)", body)
+        self.assertIn("in_src_rewrite = 1;", body)
+        self.assertIn("int ok = s.push_event(pad, sent);", body)
+        self.assertIn("in_src_rewrite = 0;", body)
+        self.assertIn("return PCMHD_PROBE_DROP;", body)
+        self.assertIn('s.event_has_name(event, "GstEventCaps")', body)
+        self.assertIn('strcmp(format, "S16LE")', body)
+        self.assertIn('strcmp(layout, "interleaved")', body)
+        self.assertIn("channels != 8", body)
+        self.assertIn("rate == 192000", body)
+        self.assertIn('channel-mask=(bitmask)0x%llx', body)
+        self.assertIn("s.caps_from_string(text)", body)
+        self.assertIn("s.mini_object_unref(replacement)", body)
+        self.assertIn("appsrc capsflex rate=%d->192000 channels=8", body)
+        self.assertIn("appsrc caps rewrite refused; original preserved", body)
+        # The sink fail-closed path must be untouched by this patch.
+        self.assertIn("nj_pcmhd_sink_ready(session);", hook[hook.index("static int on_event("):start])
+        self.assertIn('PCMHD_CAPS', hook)
+        # Harness coverage: success/DROP, refused push, untouched non-audio/wrong-rate cases,
+        # nested re-entry guard, both factory callsites and disarm.
+        self.assertIn("test_appsrc_caps_rewrite", harness)
+        self.assertIn("install_appsrc_for_test", harness)
+        self.assertIn("invoke_src_event", harness)
+        self.assertIn("src_push_result", harness)
+        self.assertIn("last_caps_string", harness)
+        self.assertIn('assert(invoke_src_event("GstEventCaps", &st) == PCMHD_PROBE_DROP)', harness)
+        self.assertIn('assert(src_push_calls == 2)', harness)
+        self.assertIn('assert(src_push_calls == 0)', harness)
+        self.assertIn("gst_element_factory_create(&appsrc_factory, 0)", harness)
+        self.assertIn('assert(!src_pad && src_probe_id == 0 && appsrc_element.pad.probes == 0)', harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
