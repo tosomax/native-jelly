@@ -191,26 +191,63 @@ static uint64_t monotonic_ms(void) {
 
 /* Defined below with the other log helpers; needed here for the EVENT lines. */
 static void sink_log(const char *fmt, ...);
+/* Defined below with the other dlsym helpers; needed here to release pad names. */
+static void *lib(const char *soname);
+static void free_name_locked(char *name);
 
 /* Classify through the public exported gst_event_has_name(). GStreamer 1.x's
  * gst_event_get_type() is the GType class function, so feeding it to
  * gst_event_type_get_name() produced "unknown" for real CAPS on the TV.
- * Stable labels only; no GstEvent struct offsets or numeric enums. */
+ * The probe mask is EVENT_DOWNSTREAM|EVENT_FLUSH: GStreamer only invokes the callback for those
+ * events (the TV run showed no GST_IS_EVENT warning), so no separate item-type accessor is needed.
+ * Every standard GStreamer 1.x name is asked in turn, most likely first; legacy custom spellings
+ * are included so a name the running version never uses simply does not match. Fallback "other".
+ * Only public APIs: no GstEvent/GstPadProbeInfo/GTypeInstance struct offsets and no numeric enums.
+ * Note that gst_event_has_name() tests the EVENT STRUCTURE name: events with no structure (e.g.
+ * EOS or FLUSH_START on stock GStreamer) still end up as "other" by design. */
 static const char *event_label_locked(const GstEvent *event) {
   if (!s.event_has_name)
     return "other";
   if (s.event_has_name(event, "caps")) return "caps";
   if (s.event_has_name(event, "stream-start")) return "stream-start";
-  if (s.event_has_name(event, "flush-start")) return "flush-start";
-  if (s.event_has_name(event, "flush-stop")) return "flush-stop";
   if (s.event_has_name(event, "segment")) return "segment";
   if (s.event_has_name(event, "eos")) return "eos";
+  if (s.event_has_name(event, "stream-collection")) return "stream-collection";
+  if (s.event_has_name(event, "flush-start")) return "flush-start";
+  if (s.event_has_name(event, "flush-stop")) return "flush-stop";
+  if (s.event_has_name(event, "tag")) return "tag";
+  if (s.event_has_name(event, "latency")) return "latency";
+  if (s.event_has_name(event, "reconfigure")) return "reconfigure";
+  if (s.event_has_name(event, "gap")) return "gap";
+  if (s.event_has_name(event, "qos")) return "qos";
+  if (s.event_has_name(event, "seek")) return "seek";
+  if (s.event_has_name(event, "navigation")) return "navigation";
+  if (s.event_has_name(event, "buffersize")) return "buffersize";
+  if (s.event_has_name(event, "sink-message")) return "sink-message";
+  if (s.event_has_name(event, "step")) return "step";
+  if (s.event_has_name(event, "toc")) return "toc";
+  if (s.event_has_name(event, "protection")) return "protection";
+  if (s.event_has_name(event, "custom-downstream")) return "custom-downstream";
+  if (s.event_has_name(event, "custom-upstream")) return "custom-upstream";
+  if (s.event_has_name(event, "custom-both")) return "custom-both";
+  if (s.event_has_name(event, "custom-downstream-oob")) return "custom-downstream-oob";
+  if (s.event_has_name(event, "custom-downstream-sticky")) return "custom-downstream-sticky";
+  if (s.event_has_name(event, "custom-both-oob")) return "custom-both-oob";
+  if (s.event_has_name(event, "custom-downstream-omp")) return "custom-downstream-omp";
+  if (s.event_has_name(event, "custom-inband")) return "custom-inband";
+  if (s.event_has_name(event, "select-streams")) return "select-streams";
+  if (s.event_has_name(event, "segment-done")) return "segment-done";
+  if (s.event_has_name(event, "toc-select")) return "toc-select";
+  if (s.event_has_name(event, "stream-group-done")) return "stream-group-done";
+  if (s.event_has_name(event, "instant-rate-change")) return "instant-rate-change";
+  if (s.event_has_name(event, "instant-rate-sync-time")) return "instant-rate-sync-time";
   return "other";
 }
 
 /* pcmhd_lock must be held. `label` comes from event_label_locked() above. Every event reaching the
- * probe is counted first; only the log lines are bounded. */
-static void log_probe_event_locked(uint64_t session, const char *label) {
+ * probe is counted first; only the log lines are bounded. The pad name uses the already resolved
+ * public gst_object_get_name(); its copy is released with g_free when that optional symbol exists. */
+static void log_probe_event_locked(uint64_t session, GstPad *pad, const char *label) {
   atomic_fetch_add_explicit(&events_total, 1, memory_order_relaxed);
   if (!strcmp(label, "caps"))
     atomic_fetch_add_explicit(&events_caps, 1, memory_order_relaxed);
@@ -233,9 +270,14 @@ static void log_probe_event_locked(uint64_t session, const char *label) {
     return;
   }
   event_log_lines++;
-  sink_log("EVENT session=%llu type=%s t=%llums",
-           (unsigned long long)session, label,
+  char *pad_name = pad && s.object_get_name ? s.object_get_name(pad) : 0;
+  sink_log("EVENT session=%llu pad=%s type=%s t=%llums",
+           (unsigned long long)session, pad_name ? pad_name : "?", label,
            (unsigned long long)monotonic_ms());
+  /* gst_object_get_name() returns a g_free-able copy. g_free is resolved optionally in
+   * resolve_probe_locked(); if it is absent, deliberately keep the bounded name (at most
+   * PCMHD_EVENT_LOG_CAP lines per session) instead of freeing with a guessed allocator. */
+  free_name_locked(pad_name);
 }
 
 /* One HOOK line per (wrapper, factory, session); bounded so a library that creates a different
@@ -251,9 +293,6 @@ struct hook_log_state {
 };
 static struct hook_log_state make_logged;
 static struct hook_log_state create_logged;
-
-/* Defined below with the other dlsym helpers; needed here to resolve g_free. */
-static void *lib(const char *soname);
 
 /* lib() never loads a new library for a name that is not already present unless the call can
  * legitimately need it; g_free is the public GLib counterpart of gst_object_get_name(). */
@@ -433,6 +472,8 @@ static int resolve_probe_locked(void) {
     } \
   } while (0)
   SYM(get_static_pad, "gst_element_get_static_pad");
+  /* Same accessor already used for factory names; here it supplies pad= in EVENT lines. */
+  SYM(object_get_name, "gst_object_get_name");
   SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
@@ -468,6 +509,11 @@ static int resolve_probe_locked(void) {
     sink_log("NOT ARMED: libgobject lacks public property set/get functions");
     return 0;
   }
+  /* Optional, never a disarming condition: release the g_free-able pad-name copies used by the
+   * EVENT lines. free_name_locked() already has the same lazy lookup as a fallback. */
+  void *glib = lib("libglib-2.0.so.0");
+  if (glib)
+    *(void **)(&s.g_free_sym) = dlsym(glib, "g_free");
   s.probe_ready = 1;
   sink_log("symbols resolved through public GStreamer/GObject APIs");
   return 1;
@@ -568,7 +614,7 @@ static int on_event(GstPad *pad, void *info, void *user) {
     if (event) {
       pthread_mutex_lock(&pcmhd_lock);
       label = event_label_locked(event);
-      log_probe_event_locked(session, label);
+      log_probe_event_locked(session, pad, label);
       pthread_mutex_unlock(&pcmhd_lock);
     }
   }

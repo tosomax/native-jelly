@@ -45,8 +45,12 @@ struct GstEvent {
   GstCaps *caps;
 };
 
+/* FakeNamedObject is the shared prefix of the objects whose names the hook reads through the
+ * public gst_object_get_name(): pads (EVENT pad= lines) and factories (HOOK create lines). */
+struct FakeNamedObject { int refs; const char *name; };
+
 struct GstPad {
-  int refs;
+  struct FakeNamedObject named;
   int probes;
   unsigned long id;
   int (*callback)(GstPad *, void *, void *);
@@ -107,9 +111,9 @@ uint64_t nj_pcmhd_session_load(void) { return session; }
 void nj_pcmhd_sink_ready(uint64_t seen) { if (seen == session) ready_calls++; }
 void nj_pcmhd_sink_refused(uint64_t seen) { if (seen == session) { refused_calls++; armed = 0; } }
 
-struct GstElementFactory { const char *name; };
-static GstElementFactory audiosink_factory = { "audiosink" };
-static GstElementFactory identity_factory = { "identity" };
+struct GstElementFactory { struct FakeNamedObject named; };
+static GstElementFactory audiosink_factory = { { 0, "audiosink" } };
+static GstElementFactory identity_factory = { { 0, "identity" } };
 static int fake_create_count;
 static int create_missing;
 
@@ -126,20 +130,23 @@ static GstElement *fake_make(const char *factory, const char *name) {
 static GstElement *fake_create(GstElementFactory *factory, const char *name) {
   (void)name;
   fake_create_count++;
-  if (!factory || strcmp(factory->name, "audiosink"))
+  if (!factory || strcmp(factory->named.name, "audiosink"))
     return &replacement_element;
   return fake_create_count % 2 ? &element : &replacement_element;
 }
 
-static const char *fake_object_get_name(GstElementFactory *factory) {
-  return factory ? factory->name : 0;
+/* Public gst_object_get_name() ABI: a g_free-able copy in production. The fake returns the
+ * fixture's static string (fake_g_free is a no-op); both pads and factories share the prefix. */
+static const char *fake_object_get_name(void *object) {
+  return object ? ((struct FakeNamedObject *)object)->name : 0;
 }
 /* The fake name accessor returns static strings, so GLib's real allocator is not involved. */
 static void fake_g_free(void *ptr) { (void)ptr; }
 
 static GstPad *fake_get_static_pad(GstElement *sink, const char *name) {
   assert(name && !strcmp(name, "sink"));
-  sink->pad.refs++;
+  sink->pad.named.name = name;
+  sink->pad.named.refs++;
   sink->pad.parent = sink;
   return &sink->pad;
 }
@@ -366,7 +373,7 @@ static int install_for_test(void) {
   GstElement *made = gst_element_factory_make("audiosink", 0);
   assert(made);
   assert(make_calls == 1);
-  assert(probe_pad && probe_id && probe_pad->probes == 1 && probe_pad->refs == 1);
+  assert(probe_pad && probe_id && probe_pad->probes == 1 && probe_pad->named.refs == 1);
   /* Creation no longer touches pcm-multi-ch; it is set on CAPS. */
   assert(element.property == 0 && replacement_element.property == 0);
   return 0;
@@ -509,21 +516,21 @@ static void test_pad_refs_install_replace_failure_and_disarm(void) {
   reset();
   install_for_test();
   GstPad *first = probe_pad;
-  assert(first->refs == 1);
+  assert(first->named.refs == 1);
   armed = 1;
   assert(gst_element_factory_make("audiosink", 0));
-  assert(make_calls == 2 && first->refs == 0 && first->probes == 0);
-  assert(probe_pad && probe_pad->refs == 1 && probe_pad->probes == 1);
+  assert(make_calls == 2 && first->named.refs == 0 && first->probes == 0);
+  assert(probe_pad && probe_pad->named.refs == 1 && probe_pad->probes == 1);
   nj_pcmhd_disarm();
   assert(!probe_pad && probe_id == 0 && probe_pad == 0);
-  assert(element.pad.refs == 0 && replacement_element.pad.refs == 0);
+  assert(element.pad.named.refs == 0 && replacement_element.pad.named.refs == 0);
 
   reset();
   add_probe_fail = 1;
   armed = 1;
   assert(gst_element_factory_make("audiosink", 0));
   assert(refused_calls == 1 && !probe_pad && probe_id == 0);
-  assert(element.pad.refs == 0 && replacement_element.pad.refs == 0);
+  assert(element.pad.named.refs == 0 && replacement_element.pad.named.refs == 0);
 }
 
 static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
@@ -617,19 +624,19 @@ static void test_event_log_counts_and_probe_timing(void) {
   uint64_t e1, c1, s1, f1;
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
   assert(e1 == e0 + 7 && c1 == c0 + 1 && s1 == s0 + 1 && f1 == f0 + 2);
-  assert(strstr(hook_log_blob, "EVENT session=1 type=caps"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=stream-start"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=flush-start"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=flush-stop"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=segment"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=eos"));
-  assert(strstr(hook_log_blob, "EVENT session=1 type=other"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=caps"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=stream-start"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-start"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=flush-stop"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=segment"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=eos"));
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=other"));
   assert(!strstr(hook_log_blob, "type=unknown")); /* the GType accessor bug */
 
   /* Bounded sequence: 64 type lines, then exactly one suppression line. */
   for (int i = 0; i < 70; i++)
     invoke_event_name("stream-start", &carrier_structure);
-  assert(count_needles(hook_log_blob, "EVENT session=1 type=") == PCMHD_EVENT_LOG_CAP);
+  assert(count_needles(hook_log_blob, "EVENT session=1 pad=sink type=") == PCMHD_EVENT_LOG_CAP);
   assert(count_needles(hook_log_blob, "suppressed after 64 events") == 1);
   nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
   assert(e1 == e0 + 77);
@@ -667,6 +674,45 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
   }
 }
 
+static void test_all_standard_event_names_and_unknown_label(void) {
+  /* Every name the hook asks gst_event_has_name() about must produce its own EVENT label.
+   * The fake compares event->name exactly, so a name absent from this list would go unnoticed. */
+  static const char *const names[] = {
+    "caps", "stream-start", "segment", "eos", "stream-collection",
+    "flush-start", "flush-stop", "tag", "latency", "reconfigure", "gap", "qos",
+    "seek", "navigation", "buffersize", "sink-message", "step", "toc", "protection",
+    "custom-downstream", "custom-upstream", "custom-both", "custom-downstream-oob",
+    "custom-downstream-sticky", "custom-both-oob", "custom-downstream-omp",
+    "custom-inband", "select-streams", "segment-done", "toc-select",
+    "stream-group-done", "instant-rate-change", "instant-rate-sync-time",
+  };
+  reset();
+  install_for_test();
+  uint64_t e0, c0, s0, f0;
+  nj_pcmhd_event_counts(&e0, &c0, &s0, &f0);
+
+  for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    hook_log_blob[0] = 0;
+    assert(invoke_event_name(names[i], &carrier_structure) == PCMHD_PROBE_OK);
+    char expected[160];
+    snprintf(expected, sizeof(expected), "EVENT session=1 pad=sink type=%s", names[i]);
+    if (!strstr(hook_log_blob, expected))
+      fprintf(stderr, "missing event label: %s\nlog: %s\n", expected, hook_log_blob);
+    assert(strstr(hook_log_blob, expected));
+  }
+
+  /* A private/vendor event name is deliberately not guessed: it stays "other". */
+  hook_log_blob[0] = 0;
+  assert(invoke_event_name("lg-private-event", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(strstr(hook_log_blob, "EVENT session=1 pad=sink type=other"));
+
+  uint64_t e1, c1, s1, f1;
+  nj_pcmhd_event_counts(&e1, &c1, &s1, &f1);
+  assert(e1 == e0 + sizeof(names) / sizeof(names[0]) + 1);
+  assert(c1 == c0 + 1 && s1 == s0 && f1 == f0); /* one "caps" in names, no start/flush */
+  nj_pcmhd_disarm();
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -677,6 +723,7 @@ int main(void) {
   test_missing_property_and_unexpected_caps_refuse_feed();
   test_multi_ch_is_set_on_caps_not_at_creation();
   test_event_log_counts_and_probe_timing();
+  test_all_standard_event_names_and_unknown_label();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

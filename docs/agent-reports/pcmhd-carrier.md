@@ -128,8 +128,17 @@ La revisione non legge più `GstPadProbeInfo.data` o `GstEvent.type` a offset ha
 - `gst_pad_probe_info_get_event()`;
 - `gst_event_has_name()` per classificare gli eventi: `gst_event_get_type()` in GStreamer 1.x è la
   funzione **GType** della classe, non l'accessor del tipo evento — passarla a
-  `gst_event_type_get_name()` produceva `unknown` anche per un CAPS reale. Nessun enum numerico o
-  offset di struct;
+  `gst_event_type_get_name()` produceva `unknown` anche per un CAPS reale. La classificazione interroga
+  tutti i nomi standard GStreamer 1.x (più alcune grafie custom legacy), in ordine di probabilità,
+  con fallback `other`. Nessun enum numerico, nessun offset di `GstEvent`, `GstPadProbeInfo` o
+  `GTypeInstance`, e nessun accessore del tipo della probe: `gst_pad_probe_info_type` non esiste, e
+  `gst_pad_probe_info_get_type` esiste solo da GStreamer 1.28. La maschera `0x140` garantisce che la
+  callback riceva solo eventi downstream/flush (nessun warning `GST_IS_EVENT` nel run TV);
+- `gst_object_get_name()` anche per il nome del pad nelle righe `EVENT`: la copia restituita viene
+  liberata con `g_free` di libglib, risolto come simbolo **opzionale**; se manca, il nome resta
+  vivo per la durata del log (al massimo 64 righe per sessione) invece di usare un allocator ipotetico.
+  Nota: `gst_event_has_name()` confronta il **nome della struttura** dell'evento: eventi senza struttura
+  (per esempio `eos` e `flush-start` stock) restano etichettati `other` anche dopo l'estensione;
 - `g_object_set()` + `g_object_get()` per impostare e verificare `pcm-multi-ch` **sull'evento CAPS**;
   le macro `G_OBJECT_GET_CLASS`/`G_TYPE_INSTANCE_GET_CLASS` non sono simboli esportati e non vengono
   risolte;
@@ -211,10 +220,14 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - `symbols resolved through public GStreamer/GObject APIs`;
 - `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto) e
   `probe installed at <ms>`;
-- `EVENT session=N type=<caps|stream-start|flush-start|flush-stop|segment|eos|other> t=<ms>` per
-  ogni evento che raggiunge la probe, fino a 64 righe per sessione, poi una sola riga
-  `EVENT session=N suppressed after 64 events`; la classificazione usa `gst_event_has_name()`, non
-  la funzione GType né enum numerici;
+- `EVENT session=N pad=<nome-pad> type=<nome> t=<ms>` per ogni evento che raggiunge la probe, fino
+  a 64 righe per sessione, poi una sola riga `EVENT session=N suppressed after 64 events`. `<nome>`
+  è uno dei nomi standard GStreamer 1.x chiesti con `gst_event_has_name()` (caps, stream-start,
+  segment, eos, stream-collection, flush-start, flush-stop, tag, latency, reconfigure, gap, qos,
+  seek, navigation, buffersize, sink-message, step, toc, protection, le varianti custom,
+  select-streams, segment-done, toc-select, stream-group-done, instant-rate-change,
+  instant-rate-sync-time) oppure `other`. `<nome-pad>` viene dal pubblico `gst_object_get_name()`;
+  la classificazione non usa la funzione GType, enum numerici o offset di struct;
 - `probe removed after X ms` al disarmo, solo se una probe era installata;
 - `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
@@ -373,3 +386,40 @@ ed **esportata** `gst_event_has_name()` (verificata con `readelf --dyn-syms` su 
 confronta solo il nome dell'evento. Set/get di `pcm-multi-ch`, contatori e riscrittura CAPS scattano
 esclusivamente per `caps`. Nessuna modifica a caps, validazione 192 kHz/8ch, timeout, gate armed o
 fail-closed. Toolchain assente: compilazione e harness C non eseguiti in questa lane.
+
+### Aggiornamento alla revisione `dts-pcm-probe-ident`
+
+Il run `095d17c9` (`docs/evidence/pcmhd-hasname-tv-result.md`) ha chiuso il bug `unknown`, ma in 30 s
+la probe ha visto solo due eventi `other` e nessuna CAPS; il log `GST_PADS:5`
+(`docs/evidence/pcmhd-hasname-tv-dtsx-gst-pads.log`) mostra il renderer `lgaudiorender0:sink` che
+negozia `audio/x-raw S16LE interleaved 44100 Hz 8ch` e due item droppati da una probe altrui.
+
+Questa revisione è **solo diagnostica** e usa esclusivamente API pubbliche:
+
+- ogni riga `EVENT` include `pad=<nome>` ottenuto con `gst_object_get_name(pad)` (già risolto per il
+  nome del factory); la copia viene liberata con `g_free` di libglib, risolto in modo opzionale — se
+  manca la si lascia vivere fino al limite di 64 righe per sessione, senza inventare un allocator;
+- `event_label_locked()` interroga con `gst_event_has_name()` **tutti** i nomi standard GStreamer 1.x,
+  ordinando i più probabili per primi, più le grafie custom legacy (`custom-downstream-omp`,
+  `custom-inband`, `custom-downstream-oob`, `custom-downstream-sticky`, `custom-both-oob`). Un nome
+  non presente nella versione in esecuzione semplicemente non corrisponde; il fallback resta `other`;
+- **nessun** accessore del tipo della probe e **nessun offset di struct**: `gst_pad_probe_info_type`
+  non è una funzione GStreamer e `gst_pad_probe_info_get_type` esiste solo dalla 1.28, quindi usare
+  l'uno o l'altro comporterebbe disarmare il hook o leggere `GstPadProbeInfo` a mano. La maschera
+  `0x140` (`EVENT_DOWNSTREAM|EVENT_FLUSH`) e l'assenza di warning `GST_IS_EVENT` nel run precedente
+  bastano a garantire che gli item siano eventi.
+
+Come leggere il prossimo run:
+
+| Evidenza nel log eventi | Interpretazione |
+|---|---|
+| `pad=lgaudiorender0:sink` con `type=caps rate=44100` (riga `sink CAPS`) | la probe è sul pad giusto; il carrier non parte perché la forma negoziata è 44.1 kHz, non per un pad sbagliato — **non** rilassare la validazione 192 kHz/8ch. |
+| `pad=<qualcosa>:proxypadN` o un pad interno di `audiobin` | la probe è installata su un pad interno che non vede le CAPS del renderer; va rivisto il punto di installazione, non la classificazione. |
+| `type=custom-downstream*` / `type=tag` / `type=latency` / `type=stream-collection` | i due eventi `other` erano eventi standard non coperti dalla vecchia lista di sei nomi. |
+| `type=other` con `pad=lgaudiorender0:sink` | evento proprietario LG o evento senza struttura (`gst_event_has_name()` guarda il nome della struttura, non il tipo evento): serve un'altra diagnostica, sempre senza offset. |
+| `pad=?` | `gst_object_get_name` non ha restituito un nome: controllare che la probe sia installata su un pad con parent valido. |
+
+`PCMHD_CAPS`, la validazione 192 kHz/8ch, la maschera della probe, il timeout, il gate armed, il
+divieto di feed prima di `PCMHD_SINK_READY` e il fail-closed sono invariati. Aggiornati harness C,
+test del gate ELF e verificatore statico. Toolchain assente in questa lane: compilazione C/Rust e
+harness C non eseguiti.

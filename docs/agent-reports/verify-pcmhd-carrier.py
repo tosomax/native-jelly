@@ -76,6 +76,7 @@ carrier = read('rust-modules/src', 'player', 'es_carrier.rs')
 engine = read('rust-modules/src', 'player', 'engine.rs')
 feed = read('rust-modules/src', 'ff.rs')
 hook = read('src', 'pcmhd_sink.c')
+harness = read('ci', 'pcmhd-sink-test.c')
 makefile = read('Makefile')
 elfcheck = read('ci', 'check-elf.sh')
 
@@ -207,11 +208,18 @@ check('refusal line reports hook_calls and create_calls',
 
 # CAPS-diagnostic follow-up: every probe event is logged (bounded) and counted, and the handshake
 # timeout is a clamped dev trigger. None of this relaxes the fail-closed handshake.
-check('probe logs every event type with a bounded per-session cap',
+check('probe logs every event type and pad with a bounded per-session cap',
       '#define PCMHD_EVENT_LOG_CAP 64' in hook
-      and 'EVENT session=%llu type=%s t=%llums' in hook
+      and 'EVENT session=%llu pad=%s type=%s t=%llums' in hook
       and 'EVENT session=%llu suppressed after %u events' in hook
-      and 'log_probe_event_locked(session, label)' in hook)
+      and 'log_probe_event_locked(session, pad, label)' in hook
+      and 's.object_get_name(pad)' in hook
+      and 'free_name_locked(pad_name)' in hook
+      and 'SYM(object_get_name, "gst_object_get_name")' in hook)
+check('pad names are released through optional public g_free, never a guessed allocator',
+      'dlsym(glib, "g_free")' in hook
+      and 'static void free_name_locked(char *name)' in hook
+      and 'static void free_name_locked(char *name);' in hook)
 check('events are classified with exported gst_event_has_name, not the GType accessor',
       'event_label_locked(event)' in hook
       and 's.event_has_name(event, "caps")' in hook
@@ -220,6 +228,28 @@ check('events are classified with exported gst_event_has_name, not the GType acc
       and 's.event_has_name(event, "flush-stop")' in hook
       and 's.event_has_name(event, "segment")' in hook
       and 's.event_has_name(event, "eos")' in hook)
+standard_event_names = {
+    'caps', 'stream-start', 'segment', 'eos', 'stream-collection', 'flush-start',
+    'flush-stop', 'tag', 'latency', 'reconfigure', 'gap', 'qos', 'seek', 'navigation',
+    'buffersize', 'sink-message', 'step', 'toc', 'protection', 'custom-downstream',
+    'custom-upstream', 'custom-both', 'custom-downstream-oob', 'custom-downstream-sticky',
+    'custom-both-oob', 'custom-downstream-omp', 'custom-inband', 'select-streams',
+    'segment-done', 'toc-select', 'stream-group-done', 'instant-rate-change',
+    'instant-rate-sync-time',
+}
+labelled_names = set(re.findall(r's\.event_has_name\(event, "([^"]+)"\)', hook))
+check('every standard GStreamer 1.x event name is asked by name, "other" is the fallback',
+      labelled_names == standard_event_names and 'return "other";' in hook,
+      f'{len(labelled_names)} labels')
+check('no probe-info, GType or GstEvent struct offsets are read',
+      all(banned not in hook for banned in (
+          'gst_pad_probe_info_type', 'gst_event_get_structure', 'g_type_name',
+          'G_TYPE_INSTANCE', 'GstEventImpl', '->type', '->data')))
+check('harness exercises all event labels, pad= lines and the "other" fallback',
+      'test_all_standard_event_names_and_unknown_label' in harness
+      and 'EVENT session=1 pad=sink type=caps' in harness
+      and 'lg-private-event' in harness
+      and 'static const char *fake_object_get_name(void *object)' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook
