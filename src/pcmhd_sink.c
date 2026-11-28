@@ -798,7 +798,10 @@ static int on_src_event(GstPad *pad, void *info, void *user) {
   if (atomic_fetch_add_explicit(&told_appsrc, 1, memory_order_relaxed) == 0)
     sink_log("session=%llu appsrc caps via peer rate=%d->192000 channels=8 ok=%d",
              (unsigned long long)session, rate, ok);
-  return PCMHD_PROBE_OK;
+  /* On success the original CAPS must NOT continue: it would reach the peer after our 192 kHz
+   * event and win. DROP also keeps libpf's own dropping probe from seeing it. On failure the
+   * original is preserved (fail-open). */
+  return ok ? PCMHD_PROBE_DROP : PCMHD_PROBE_OK;
 }
 
 /* pcmhd_lock must be held. Each appsrc "src" pad owns one entry; reinstalling the same pad replaces

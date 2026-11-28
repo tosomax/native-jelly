@@ -294,11 +294,11 @@ check('multiple appsrc pads keep separate probes, named in the log, and disarm c
       and 'test_two_appsrc_probes_are_kept' in harness
       and '"audio-app-es", "video-app-es"' in harness
       and 'assert(src_probes_count == PCMHD_SRC_PROBES_MAX)' in harness)
-check('appsrc injects 192000/8ch into the peer, never drops and releases the peer',
+check('appsrc injects 192000/8ch into the peer, drops the original on success and releases the peer',
       all(needle in hook for needle in (
           'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'in_src_rewrite = 0;',
           'GstPad *peer = s.get_peer(pad);', 'int ok = s.send_event(peer, sent);',
-          's.object_unref(peer)', 'return PCMHD_PROBE_OK;',
+          's.object_unref(peer)', 'return ok ? PCMHD_PROBE_DROP : PCMHD_PROBE_OK;',
           's.event_has_name(event, "GstEventCaps")', 'strcmp(st_name, "audio/x-raw")',
           'strcmp(format, "S16LE")', 'strcmp(layout, "interleaved")',
           'channels != 8', 'rate == 192000', 'channel-mask=(bitmask)0x%llx',

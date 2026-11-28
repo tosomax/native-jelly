@@ -883,12 +883,12 @@ static void test_appsrc_caps_rewrite(void) {
   GstStructure st;
 
   /* 44100/8ch S16LE interleaved: the replacement goes to the downstream PEER with send_event,
-   * the original is passed through (OK, never DROP) and the peer reference is released. */
+   * the original is DROPPED (else it would overtake our event) and the peer reference is released. */
   reset();
   install_appsrc_for_test();
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent);
   assert(last_sent->caps == &appsrc_replacement_caps);
   assert(last_sent->caps->structure->rate == 192000);
@@ -900,7 +900,7 @@ static void test_appsrc_caps_rewrite(void) {
   assert(ready_calls == 0 && refused_calls == 0); /* no sink handshake/feed change */
 
   /* A second CAPS still injects to the peer but the diagnostic line is once per session. */
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
   assert(count_needles(hook_log_blob, "appsrc caps via peer") == 1);
   nj_pcmhd_disarm();
@@ -959,7 +959,7 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.channel_mask = 0;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
   assert(send_calls == 1 && !strstr(last_caps_string, "channel-mask"));
   nj_pcmhd_disarm();
 
