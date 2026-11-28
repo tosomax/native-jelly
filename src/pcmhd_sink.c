@@ -557,6 +557,25 @@ static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size) {
              rate);
 }
 
+/* Dev-only override used to bisect the carrier CAPS on the TV without rebuilding. The app's /tmp
+ * is where the other nativejelly-* triggers live, so the same path works in-process. */
+static int carrier_caps_override(char *out, size_t size) {
+  FILE *f = fopen("/tmp/nativejelly-pcmhd-caps", "r");
+  if (!f)
+    return 0;
+  size_t got = fread(out, 1, size - 1, f);
+  fclose(f);
+  if (!got)
+    return 0;
+  out[got] = 0;
+  char *nl = strchr(out, '\n');
+  if (nl)
+    *nl = 0;
+  while (got && (out[got - 1] == '\r' || out[got - 1] == ' '))
+    out[--got] = 0;
+  return got != 0;
+}
+
 static int carrier_fields_match(GstStructure *st) {
   int clock_x4 = 0, data_rate = 0, data_channels = 0, data_bps = 0;
   unsigned int acmod = 1;
@@ -707,7 +726,13 @@ static int on_event(GstPad *pad, void *info, void *user) {
     s.structure_get_uint64(audio_st, "channel-mask", &mask);
   }
   char carrier_text[PCMHD_CARRIER_TEXT_MAX];
-  carrier_caps_text(rate, mask, carrier_text, sizeof(carrier_text));
+  /* Dev trigger wins over the built-in shape: it lets several CAPS variants be tested on the TV
+   * with one build while the carrier handshake is being brought up. */
+  if (!carrier_caps_override(carrier_text, sizeof(carrier_text)))
+    carrier_caps_text(rate, mask, carrier_text, sizeof(carrier_text));
+  else if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu carrier caps from trigger: %s",
+             (unsigned long long)session, carrier_text);
   GstCaps *carrier = s.caps_from_string(carrier_text);
   if (!carrier) {
     refuse_carrier(session, "gst_caps_from_string refused the carrier caps");
