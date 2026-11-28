@@ -560,7 +560,11 @@ static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size) {
 /* Dev-only override used to bisect the carrier CAPS on the TV without rebuilding. The app's /tmp
  * is where the other nativejelly-* triggers live, so the same path works in-process. */
 static int carrier_caps_override(char *out, size_t size) {
-  FILE *f = fopen("/tmp/nativejelly-pcmhd-caps", "r");
+  /* The triggers live in the per-app runtime root (/tmp/<app-id>/nativejelly-*), exactly where the
+   * Rust devtrig reads them; the bare /tmp path is kept as a fallback for a shared /tmp build. */
+  FILE *f = fopen("/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-caps", "r");
+  if (!f)
+    f = fopen("/tmp/nativejelly-pcmhd-caps", "r");
   if (!f)
     return 0;
   size_t got = fread(out, 1, size - 1, f);
