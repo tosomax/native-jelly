@@ -17,10 +17,11 @@
  *     interposition, unexpected caps, a missing property, or a rejected replacement all fail closed.
  *   - Both factory wrappers forward unconditionally; arming only adds the probe installation.
  *
- * `gst_pad_send_event()` returning true proves the downstream chain accepted the replacement; it
- * does NOT prove how LG's sink parsed it. That final step remains device-only evidence. The original
- * CAPS event is dropped only after acceptance; on refusal it is allowed to continue and Rust is
- * disarmed before any further carrier feed.
+ * The carrier CAPS replacement is pushed from the audioresample src pad (never sent into the sink
+ * pad from its own probe: that re-enters the probe and aborts the app). A successful push does NOT
+ * prove how LG's sink parsed it; that final step remains device-only evidence. The original CAPS
+ * is dropped only after a successful push; on refusal it continues and Rust is disarmed before any
+ * further carrier feed.
  *
  * Log: the event log through `nj_pcmhd_hooks_log()` (Rust) is the primary channel — the file at
  * /tmp/nativejelly-pcmhd-sink.log is only a secondary copy. A failed fopen() can no longer hide
@@ -57,6 +58,10 @@ extern void nj_pcmhd_hooks_log(const char *message);
   "data-channels=(int)8, data-bps=(int)16"
 /* Public GstPadProbeType EVENT_DOWNSTREAM|EVENT_FLUSH and GstPadProbeReturn OK/DROP. */
 #define PCMHD_EVENT_PROBE_MASK 0x140u
+/* The audioresample src pad sees downstream events only; no FLUSH bit is needed. */
+#define PCMHD_SRC_PROBE_MASK 0x40u
+/* Several audioresample elements may exist; keep one probe per src pad. */
+#define PCMHD_SRC_PROBES_MAX 4
 #define PCMHD_PROBE_OK 0
 #define PCMHD_PROBE_DROP 1
 
@@ -83,6 +88,8 @@ typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
+/* From a src pad gst_pad_send_event() fails ("wrong direction"); push is the public counterpart. */
+typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -117,6 +124,7 @@ struct syms {
   add_probe_fn add_probe;
   remove_probe_fn remove_probe;
   send_event_fn send_event;
+  pad_push_event_fn push_event;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -140,10 +148,18 @@ static struct syms s;
 static pthread_mutex_t pcmhd_lock = PTHREAD_MUTEX_INITIALIZER;
 static GstPad *probe_pad;
 static unsigned long probe_id;
+/* One audioresample src-pad probe per element, alongside the sink probe. */
+struct src_probe {
+  GstPad *pad;
+  unsigned long id;
+};
+static struct src_probe src_probes[PCMHD_SRC_PROBES_MAX];
+static unsigned src_probes_count;
 /* Installation timestamp/session for the disarm line: distinguishes "removed before CAPS". */
 static uint64_t probe_installed_ms;
 static uint64_t probe_session;
-static __thread int in_carrier;
+/* gst_pad_push_event() re-enters the same probe; this guard stops a nested rewrite. */
+static __thread int in_src_rewrite;
 /* Real gst_element_factory_make may implement itself by calling gst_element_factory_create. Such a
  * nested create is an implementation detail of MAKE, not a libpf callsite: it must be forwarded
  * without counting, logging or installing a second probe. */
@@ -154,7 +170,7 @@ static _Atomic unsigned told_rewrite;
 static _Atomic unsigned told_refused;
 /* The CAPS-time parent name is logged once per installation, not once per event. */
 static _Atomic unsigned told_parent;
-/* The rewritten carrier shape (rate + data-rate + clock-x4) is logged once per session. */
+/* The successful push at audioresample is logged once per session. */
 static _Atomic unsigned told_carrier_caps;
 /* Entry counts are deliberately process-lifetime: the Rust refusal line must be able to say the
  * wrappers were NEVER entered even when every log file is missing. */
@@ -475,6 +491,8 @@ static int resolve_probe_locked(void) {
   SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
+  /* Src-pad rewrite needs push; send_event is never called from a probe again. */
+  SYM(push_event, "gst_pad_push_event");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -686,7 +704,7 @@ static int on_event(GstPad *pad, void *info, void *user) {
       pthread_mutex_unlock(&pcmhd_lock);
     }
   }
-  if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event || in_carrier)
+  if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event)
     return PCMHD_PROBE_OK;
   if (!label || strcmp(label, "caps"))
     return PCMHD_PROBE_OK;
@@ -722,47 +740,129 @@ static int on_event(GstPad *pad, void *info, void *user) {
     return PCMHD_PROBE_OK;
   }
 
-  GstStructure *audio_st = s.caps_get_structure(caps, 0);
-  int rate = 0;
+  /* NO send_event from inside this probe: it re-enters the sink pad probe and the TV aborts with
+   * SIGABRT, even for a byte-identical CAPS. The rewrite now happens upstream on the audioresample
+   * src pad. A PCM CAPS that is not yet a carrier is a fail-closed refusal, not a crash. */
+  refuse_carrier(session, "sink did not receive the carrier CAPS");
+  return PCMHD_PROBE_OK;
+}
+
+/* audioresample src pad: rewrite the CAPS BEFORE the renderer, never from inside the sink probe.
+ * Sending an event into the sink pad from its own probe re-enters that probe and aborts the app
+ * (SIGABRT on the TV, even for an identical CAPS). Pushing from this src pad reaches the normal
+ * chain and dropping the original makes the carrier CAPS win. The data clock is carried by
+ * data-rate/clock-x4 while the negotiated rate is preserved, so audioresample never converts. */
+static int on_resample_event(GstPad *pad, void *info, void *user) {
+  uint64_t session = (uint64_t)(uintptr_t)user;
+  if (in_src_rewrite)
+    return PCMHD_PROBE_OK;
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return PCMHD_PROBE_OK;
+  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.push_event)
+    return PCMHD_PROBE_OK;
+  GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
+  if (!event || !s.event_has_name(event, "GstEventCaps"))
+    return PCMHD_PROBE_OK;
+  GstCaps *caps = 0;
+  s.event_parse_caps(event, &caps);
+  if (!caps)
+    return PCMHD_PROBE_OK;
+  GstStructure *st = s.caps_get_structure(caps, 0);
+  if (!st)
+    return PCMHD_PROBE_OK;
+  const char *name = s.structure_get_name(st);
+  const char *format = s.structure_get_string(st, "format");
+  const char *layout = s.structure_get_string(st, "layout");
+  int rate = 0, channels = 0, es = 0;
   uint64_t mask = 0;
-  if (audio_st) {
-    s.structure_get_int(audio_st, "rate", &rate);
-    s.structure_get_uint64(audio_st, "channel-mask", &mask);
+  if (!name || strcmp(name, "audio/x-raw"))
+    return PCMHD_PROBE_OK;
+  if (!format || strcmp(format, "S16LE") || !layout || strcmp(layout, "interleaved"))
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "channels", &channels) || channels != 8)
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "rate", &rate) || !pcm_rate_ok(rate))
+    return PCMHD_PROBE_OK;
+  /* An already-complete carrier must pass through untouched. */
+  if (s.structure_get_boolean(st, "es", &es) && es)
+    return PCMHD_PROBE_OK;
+  s.structure_get_uint64(st, "channel-mask", &mask);
+
+  char text[PCMHD_CARRIER_TEXT_MAX];
+  if (carrier_caps_override(text, sizeof(text))) {
+    if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
+      sink_log("session=%llu carrier caps from trigger: %s",
+               (unsigned long long)session, text);
+  } else {
+    carrier_caps_text(rate, mask, text, sizeof(text));
   }
-  char carrier_text[PCMHD_CARRIER_TEXT_MAX];
-  /* Dev trigger wins over the built-in shape: it lets several CAPS variants be tested on the TV
-   * with one build while the carrier handshake is being brought up. */
-  if (!carrier_caps_override(carrier_text, sizeof(carrier_text)))
-    carrier_caps_text(rate, mask, carrier_text, sizeof(carrier_text));
-  else if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
-    sink_log("session=%llu carrier caps from trigger: %s",
-             (unsigned long long)session, carrier_text);
-  GstCaps *carrier = s.caps_from_string(carrier_text);
-  if (!carrier) {
-    refuse_carrier(session, "gst_caps_from_string refused the carrier caps");
+  GstCaps *replacement = s.caps_from_string(text);
+  if (!replacement) {
+    sink_log("session=%llu audioresample caps_from_string refused; original preserved",
+             (unsigned long long)session);
     return PCMHD_PROBE_OK;
   }
-  GstEvent *sent = s.event_new_caps(carrier);
-  s.mini_object_unref(carrier);
+  GstEvent *sent = s.event_new_caps(replacement);
+  s.mini_object_unref(replacement);
   if (!sent) {
-    refuse_carrier(session, "gst_event_new_caps failed");
+    sink_log("session=%llu audioresample event_new_caps failed; original preserved",
+             (unsigned long long)session);
     return PCMHD_PROBE_OK;
   }
-  in_carrier = 1;
-  /* gst_pad_send_event consumes the event. The nested CAPS re-enters this probe and passes through. */
-  int ok = s.send_event(pad, sent);
-  in_carrier = 0;
+  in_src_rewrite = 1;
+  int ok = s.push_event(pad, sent);
+  in_src_rewrite = 0;
   if (!ok) {
-    refuse_carrier(session, "downstream rejected the replacement CAPS event; original CAPS preserved");
+    sink_log("session=%llu audioresample carrier CAPS push refused; original preserved",
+             (unsigned long long)session);
     return PCMHD_PROBE_OK;
   }
-  if (atomic_fetch_add_explicit(&told_rewrite, 1, memory_order_relaxed) == 0)
-    sink_log("session=%llu replacement carrier CAPS accepted downstream (send_event=1); original dropped", (unsigned long long)session);
   if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
-    sink_log("session=%llu carrier caps rate=%d data-rate=192000 clock-x4=1",
+    sink_log("session=%llu carrier caps pushed at audioresample rate=%d",
              (unsigned long long)session, rate);
-  nj_pcmhd_sink_ready(session);
   return PCMHD_PROBE_DROP;
+}
+
+/* pcmhd_lock must be held. One entry per audioresample src pad; reinstalling the same pad replaces
+ * only that entry. A full table logs and installs nothing rather than dropping an existing probe. */
+static void install_src_probe_locked(GstElement *element, uint64_t session) {
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return;
+  GstPad *pad = s.get_static_pad(element, "src");
+  if (!pad) {
+    sink_log("session=%llu audioresample has no src pad", (unsigned long long)session);
+    return;
+  }
+  for (unsigned i = 0; i < src_probes_count; i++) {
+    if (src_probes[i].pad == pad) {
+      s.remove_probe(src_probes[i].pad, src_probes[i].id);
+      s.object_unref(src_probes[i].pad);
+      src_probes[i] = src_probes[--src_probes_count];
+      src_probes[src_probes_count].pad = 0;
+      src_probes[src_probes_count].id = 0;
+      break;
+    }
+  }
+  if (src_probes_count >= PCMHD_SRC_PROBES_MAX) {
+    s.object_unref(pad);
+    sink_log("session=%llu audioresample probe table full (%u); no probe installed",
+             (unsigned long long)session, src_probes_count);
+    return;
+  }
+  unsigned long id = s.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_resample_event,
+                                 (void *)(uintptr_t)session, 0);
+  if (!id) {
+    s.object_unref(pad);
+    sink_log("session=%llu audioresample probe installation failed", (unsigned long long)session);
+    return;
+  }
+  src_probes[src_probes_count].pad = pad;
+  src_probes[src_probes_count].id = id;
+  src_probes_count++;
+  char *name = s.object_get_name ? s.object_get_name(element) : 0;
+  sink_log("session=%llu audioresample %s found: probe %lu on src pad",
+           (unsigned long long)session, name ? name : "?", id);
+  free_name_locked(name);
 }
 
 /* pcmhd_lock must be held. get_static_pad returns one transfer-full reference; it is stored directly
@@ -814,6 +914,18 @@ void nj_pcmhd_disarm(void) {
     sink_log("session=%llu probe removed after %llu ms",
              (unsigned long long)probe_session, (unsigned long long)held_ms);
   }
+  if (src_probes_count) {
+    unsigned removed = src_probes_count;
+    for (unsigned i = 0; i < src_probes_count; i++) {
+      s.remove_probe(src_probes[i].pad, src_probes[i].id);
+      s.object_unref(src_probes[i].pad);
+      src_probes[i].pad = 0;
+      src_probes[i].id = 0;
+    }
+    src_probes_count = 0;
+    sink_log("session=%llu %u audioresample probes removed",
+             (unsigned long long)probe_session, removed);
+  }
   reset_counters_locked();
   /* A new generation gets fresh HOOK lines and releases cached GStreamer names. */
   clear_hook_log_locked(&make_logged);
@@ -827,6 +939,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   int probe_ready = 0;
   int armed = nj_pcmhd_armed_load();
   int audiosink = factory_name && !strcmp(factory_name, "audiosink");
+  int audioresample = factory_name && !strcmp(factory_name, "audioresample");
 
   atomic_fetch_add_explicit(&make_calls_total, 1, memory_order_relaxed);
   pthread_mutex_lock(&pcmhd_lock);
@@ -834,7 +947,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
                           armed, session, &make_logged);
   int make_ready = resolve_make_locked();
   make = s.make;
-  if (make_ready && armed && audiosink)
+  if (make_ready && armed && (audiosink || audioresample))
     probe_ready = resolve_probe_locked();
   pthread_mutex_unlock(&pcmhd_lock);
 
@@ -845,7 +958,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
       sink_log("NOT ARMED: real gst_element_factory_make unavailable");
     return 0;
   }
-  if (armed && audiosink && !probe_ready)
+  if (armed && (audiosink || audioresample) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory still forwarded");
 
   /* Guard ONLY the real call: a create it invokes internally must not masquerade as a libpf
@@ -854,9 +967,13 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   in_real_make = 1;
   GstElement *element = make(factory_name, name);
   in_real_make = previous;
-  if (element && nj_pcmhd_armed_load() && audiosink && session == nj_pcmhd_session_load()) {
+  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample)
+      && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
-    install_locked(element, session);
+    if (audiosink)
+      install_locked(element, session);
+    if (audioresample)
+      install_src_probe_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;
@@ -871,6 +988,7 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   int probe_ready = 0;
   int armed = nj_pcmhd_armed_load();
   int audiosink = 0;
+  int audioresample = 0;
 
   /* The real make may call create internally. That nested call is an implementation detail of
    * make, not a libpf callsite: resolve and forward it, but do not count it, log it, or install
@@ -896,7 +1014,8 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   int create_ready = resolve_create_locked();
   create = s.create;
   audiosink = factory_name && !strcmp(factory_name, "audiosink");
-  if (create_ready && armed && audiosink)
+  audioresample = factory_name && !strcmp(factory_name, "audioresample");
+  if (create_ready && armed && (audiosink || audioresample))
     probe_ready = resolve_probe_locked();
   if (fresh_name && !adopted)
     free_name_locked(fresh_name);
@@ -907,13 +1026,17 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
       sink_log("NOT ARMED: real gst_element_factory_create unavailable");
     return 0;
   }
-  if (armed && audiosink && !probe_ready)
+  if (armed && (audiosink || audioresample) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory_create still forwarded");
 
   GstElement *element = create(factory, name);
-  if (element && nj_pcmhd_armed_load() && audiosink && session == nj_pcmhd_session_load()) {
+  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample)
+      && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
-    install_locked(element, session);
+    if (audiosink)
+      install_locked(element, session);
+    if (audioresample)
+      install_src_probe_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;

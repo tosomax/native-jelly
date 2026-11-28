@@ -110,6 +110,13 @@ static int nested_return;
 static GstEvent *last_sent;
 /* The carrier string built at runtime from the negotiated rate, captured by fake_caps_from_string. */
 static char last_caps_string[512];
+/* audioresample src-pad rewrite fixtures. */
+static GstElement resample_element;
+static GstElementFactory resample_factory = { { 0, "audioresample" } };
+static int push_result;
+static int push_calls;
+static GstEvent *last_pushed_event;
+static GstPad *last_push_pad;
 /* Stub for the Rust export used by sink_log(); the device build writes the real event log. */
 static char hook_log_blob[8192];
 static int hook_log_calls;
@@ -138,6 +145,8 @@ static GstElement *fake_make(const char *factory, const char *name) {
   /* Real GStreamer's make may be implemented through create; exercise that nested callsite. */
   if (make_calls_create)
     return gst_element_factory_create(&audiosink_factory, name);
+  if (factory && !strcmp(factory, "audioresample"))
+    return &resample_element;
   if (!factory || strcmp(factory, "audiosink"))
     return &replacement_element;
   return make_calls % 2 ? &element : &replacement_element;
@@ -146,6 +155,8 @@ static GstElement *fake_make(const char *factory, const char *name) {
 static GstElement *fake_create(GstElementFactory *factory, const char *name) {
   (void)name;
   fake_create_count++;
+  if (factory && !strcmp(factory->named.name, "audioresample"))
+    return &resample_element;
   if (!factory || strcmp(factory->named.name, "audiosink"))
     return &replacement_element;
   return fake_create_count % 2 ? &element : &replacement_element;
@@ -160,7 +171,7 @@ static const char *fake_object_get_name(void *object) {
 static void fake_g_free(void *ptr) { (void)ptr; }
 
 static GstPad *fake_get_static_pad(GstElement *sink, const char *name) {
-  assert(name && !strcmp(name, "sink"));
+  assert(name && (!strcmp(name, "sink") || !strcmp(name, "src")));
   sink->pad.named.name = name;
   sink->pad.named.refs++;
   sink->pad.parent = sink;
@@ -177,7 +188,7 @@ static GstElement *fake_pad_get_parent(GstPad *pad) {
 
 static unsigned long fake_add_probe(GstPad *pad, unsigned int mask, int (*callback)(GstPad *, void *, void *), void *user, void (*destroy)(void *)) {
   (void)destroy;
-  assert(mask == PCMHD_EVENT_PROBE_MASK);
+  assert(mask == PCMHD_EVENT_PROBE_MASK || mask == PCMHD_SRC_PROBE_MASK);
   if (add_probe_fail)
     return 0;
   add_probe_calls++;
@@ -192,6 +203,19 @@ static void fake_remove_probe(GstPad *pad, unsigned long id) {
   assert(id == pad->id);
   if (pad->probes > 0)
     pad->probes--;
+}
+
+/* gst_pad_push_event() on the audioresample src pad re-enters our probe. The in_src_rewrite guard
+ * must stop the nested call from pushing a second event. */
+static int fake_pad_push_event(GstPad *pad, GstEvent *event) {
+  push_calls++;
+  last_pushed_event = event;
+  last_push_pad = pad;
+  if (pad->callback) {
+    FakeProbeInfo info = { event };
+    pad->callback(pad, &info, pad->user);
+  }
+  return push_result;
 }
 
 static int fake_send_event(GstPad *pad, GstEvent *event) {
@@ -331,6 +355,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_add_probe", fake_add_probe);
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
+  SYM("gst_pad_push_event", fake_pad_push_event);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
@@ -374,12 +399,16 @@ static void reset(void) {
   memset(&s, 0, sizeof(s));
   probe_pad = 0;
   probe_id = 0;
-  in_carrier = 0;
+  memset(src_probes, 0, sizeof(src_probes));
+  src_probes_count = 0;
+  in_src_rewrite = 0;
   memset(&element, 0, sizeof(element));
   memset(&replacement_element, 0, sizeof(replacement_element));
+  memset(&resample_element, 0, sizeof(resample_element));
   element.has_property = replacement_element.has_property = 1;
   element.name = "lgaudiorender0";
   replacement_element.name = "lgaudiorender1";
+  resample_element.name = "audioresample0";
   base_caps(&carrier_structure, 1);
   carrier_caps.structure = &carrier_structure;
   memset(&replacement_event, 0, sizeof(replacement_event));
@@ -400,6 +429,10 @@ static void reset(void) {
   send_calls = 0;
   nested_return = -1;
   last_sent = 0;
+  push_result = 1;
+  push_calls = 0;
+  last_pushed_event = 0;
+  last_push_pad = 0;
   reset_counters_locked();
 }
 
@@ -431,6 +464,27 @@ static int invoke_event(const char *structure_name, GstStructure *st) {
 
 static int invoke_caps(GstStructure *st) {
   return invoke_event("GstEventCaps", st);
+}
+
+static int install_resample_for_test(void) {
+  armed = 1;
+  GstElement *made = gst_element_factory_make("audioresample", 0);
+  assert(made == &resample_element);
+  assert(src_probes_count == 1 && src_probes[0].pad && src_probes[0].id);
+  assert(src_probes[0].pad->probes == 1 && src_probes[0].pad->named.refs == 1);
+  assert(!probe_pad); /* the audioresample path must not install a sink probe */
+  return 0;
+}
+
+static int invoke_resample_event(const char *structure_name, GstStructure *st) {
+  GstStructure structure;
+  memset(&structure, 0, sizeof(structure));
+  structure.name = structure_name;
+  GstCaps caps = { st };
+  GstEvent event = { structure_name ? &structure : 0, &caps };
+  FakeProbeInfo info = { &event };
+  assert(src_probes_count && src_probes[0].pad && src_probes[0].pad->callback);
+  return src_probes[0].pad->callback(src_probes[0].pad, &info, src_probes[0].pad->user);
 }
 
 static int count_needles(const char *blob, const char *needle) {
@@ -581,10 +635,10 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
     base_caps(&st, es_values[i]);
     char what[64];
     snprintf(what, sizeof(what), "es fixture %d", es_values[i]);
-    expect_caps(PCMHD_PROBE_DROP, &st, what);
-    assert(send_calls == 1 && ready_calls == 1 && refused_calls == 0);
-    assert(last_sent == &replacement_event && last_sent->caps == &carrier_caps);
-    assert(nested_return == PCMHD_PROBE_OK); /* nested carrier CAPS must pass through */
+    expect_caps(PCMHD_PROBE_OK, &st, what);
+    /* The sink NEVER sends a CAPS event into its own pad: it refuses, fail-closed, no crash. */
+    assert(send_calls == 0 && ready_calls == 0 && refused_calls == 1 && armed == 0);
+    assert(strstr(hook_log_blob, "sink did not receive the carrier CAPS"));
     nj_pcmhd_disarm();
   }
 
@@ -592,9 +646,9 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   install_for_test();
   GstStructure incomplete;
   base_caps(&incomplete, 1);
-  incomplete.data_bps = 8; /* es=true but incomplete: still rewrite */
-  expect_caps(PCMHD_PROBE_DROP, &incomplete, "es=true but incomplete carrier fields");
-  assert(send_calls == 1 && ready_calls == 1 && refused_calls == 0);
+  incomplete.data_bps = 8; /* es=true but incomplete: the upstream rewrite must supply the fields */
+  expect_caps(PCMHD_PROBE_OK, &incomplete, "es=true but incomplete carrier fields");
+  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 1 && armed == 0);
   nj_pcmhd_disarm();
 
   reset();
@@ -606,14 +660,14 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   nj_pcmhd_disarm();
 }
 
-static void test_rejected_replacement_preserves_original_and_refuses_feed(void) {
+static void test_sink_refuses_non_carrier_without_sending_an_event(void) {
   reset();
   install_for_test();
-  send_result = 0;
+  send_result = 0; /* irrelevant: the sink must not call send_event at all */
   GstStructure st;
   base_caps(&st, 0);
-  expect_caps(PCMHD_PROBE_OK, &st, "rejected replacement preserves original");
-  assert(send_calls == 1 && refused_calls == 1 && ready_calls == 0 && armed == 0);
+  expect_caps(PCMHD_PROBE_OK, &st, "non-carrier CAPS refused without re-entrant send");
+  assert(send_calls == 0 && refused_calls == 1 && ready_calls == 0 && armed == 0);
   nj_pcmhd_disarm();
 }
 
@@ -712,8 +766,8 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
     assert(element.property == 0); /* creation must not touch the property */
 
     GstStructure st;
-    base_caps(&st, 0);
-    expect_caps(PCMHD_PROBE_DROP, &st, "pcm-multi-ch becomes true on CAPS");
+    base_caps(&st, 1); /* complete carrier: the upstream probe already did the rewrite */
+    expect_caps(PCMHD_PROBE_OK, &st, "pcm-multi-ch becomes true on CAPS");
     assert(strstr(hook_log_blob, "pcm-multi-ch on CAPS = 1"));
     assert(strstr(hook_log_blob, "pcm-multi-ch verified on CAPS"));
     /* The pre-set read distinguishes "already true" from a successful set; the parent name is
@@ -721,11 +775,11 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
     assert(strstr(hook_log_blob, "session=1 pcm-multi-ch before=0"));
     assert(strstr(hook_log_blob, "session=1 caps parent=lgaudiorender0"));
     assert(count_needles(hook_log_blob, "caps parent=") == 1);
-    assert(element.property == 1 && ready_calls == 1 && refused_calls == 0 && send_calls == 1);
+    assert(element.property == 1 && ready_calls == 1 && refused_calls == 0 && send_calls == 0);
     assert(element.refs == 0); /* the parent reference from get_parent was released */
 
     /* A second CAPS in the same session sees before=1 and must NOT repeat the parent line. */
-    expect_caps(PCMHD_PROBE_DROP, &st, "second CAPS: property already true");
+    expect_caps(PCMHD_PROBE_OK, &st, "second CAPS: property already true");
     assert(strstr(hook_log_blob, "session=1 pcm-multi-ch before=1"));
     assert(count_needles(hook_log_blob, "caps parent=") == 1);
     nj_pcmhd_disarm();
@@ -797,23 +851,24 @@ static void test_structure_name_classification_and_log(void) {
   nj_pcmhd_disarm();
 }
 
-static void test_negotiated_rate_is_kept_in_carrier_caps(void) {
+static void test_audioresample_carrier_push(void) {
   const int rates[] = { 44100, 48000, 192000 };
   GstStructure st;
 
   for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
     reset();
-    install_for_test();
+    install_resample_for_test();
     base_caps(&st, 0); /* es absent: rewrite required */
     st.rate = rates[i];
-    expect_caps(PCMHD_PROBE_DROP, &st, "negotiated PCM gets carrier fields");
-    assert(send_calls == 1 && refused_calls == 0 && ready_calls == 1);
-    assert(strstr(last_caps_string, "format=(string)S16LE"));
-    assert(strstr(last_caps_string, "layout=(string)interleaved"));
-    assert(strstr(last_caps_string, "channels=(int)8"));
+    assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_DROP);
+    assert(push_calls == 1 && last_push_pad == src_probes[0].pad && last_pushed_event);
+    assert(send_calls == 0 && refused_calls == 0); /* nothing sent into a sink pad */
 
     char expected_rate[64];
     snprintf(expected_rate, sizeof(expected_rate), "rate=(int)%d", rates[i]);
+    assert(strstr(last_caps_string, "format=(string)S16LE"));
+    assert(strstr(last_caps_string, "layout=(string)interleaved"));
+    assert(strstr(last_caps_string, "channels=(int)8"));
     assert(strstr(last_caps_string, expected_rate));
     assert(strstr(last_caps_string, "data-rate=(int)192000"));
     assert(strstr(last_caps_string, "clock-x4=(boolean)true"));
@@ -822,16 +877,63 @@ static void test_negotiated_rate_is_kept_in_carrier_caps(void) {
 
     char expected_log[96];
     snprintf(expected_log, sizeof(expected_log),
-             "carrier caps rate=%d data-rate=192000 clock-x4=1", rates[i]);
+             "carrier caps pushed at audioresample rate=%d", rates[i]);
     assert(strstr(hook_log_blob, expected_log));
 
-    /* The diagnostic line is once per session even when another CAPS arrives. */
+    /* The nested callback did not push again; the log is once per session. */
     if (i == 0) {
-      expect_caps(PCMHD_PROBE_DROP, &st, "second 44100 caps");
-      assert(count_needles(hook_log_blob, "carrier caps rate=") == 1);
+      assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_DROP);
+      assert(push_calls == 2);
+      assert(count_needles(hook_log_blob, "carrier caps pushed at audioresample") == 1);
     }
     nj_pcmhd_disarm();
+    assert(src_probes_count == 0 && resample_element.pad.probes == 0);
   }
+
+  /* An already-carrier CAPS passes through untouched. */
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 1);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(push_calls == 0);
+  nj_pcmhd_disarm();
+
+  /* A refused push must not drop the original. */
+  reset();
+  install_resample_for_test();
+  push_result = 0;
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(push_calls == 1 && send_calls == 0);
+  assert(strstr(hook_log_blob, "audioresample carrier CAPS push refused; original preserved"));
+  nj_pcmhd_disarm();
+
+  /* Non-audio and unsupported rates are untouched. */
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  st.rate = 48000;
+  st.name = "video/x-raw";
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(push_calls == 0);
+
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  st.rate = 96000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(push_calls == 0);
+  nj_pcmhd_disarm();
+
+  /* factory_create installs and disarm removes the src probe too. */
+  reset();
+  armed = 1;
+  assert(gst_element_factory_create(&resample_factory, 0) == &resample_element);
+  assert(src_probes_count == 1 && src_probes[0].pad == &resample_element.pad);
+  nj_pcmhd_disarm();
+  assert(src_probes_count == 0 && resample_element.pad.probes == 0);
 }
 
 int main(void) {
@@ -840,12 +942,12 @@ int main(void) {
   test_nested_create_from_real_make_is_silent();
   test_pad_refs_install_replace_failure_and_disarm();
   test_caps_false_absent_nonboolean_incomplete_and_complete();
-  test_rejected_replacement_preserves_original_and_refuses_feed();
+  test_sink_refuses_non_carrier_without_sending_an_event();
   test_missing_property_and_unexpected_caps_refuse_feed();
   test_multi_ch_is_set_on_caps_not_at_creation();
   test_event_log_counts_and_probe_timing();
   test_structure_name_classification_and_log();
-  test_negotiated_rate_is_kept_in_carrier_caps();
+  test_audioresample_carrier_push();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

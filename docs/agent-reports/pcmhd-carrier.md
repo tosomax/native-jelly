@@ -584,3 +584,32 @@ validazione finale controlla lo stesso valore. Motivo: libpf supporta al massimo
 Timeout, gate armed, fail-closed, divieto di feed prima di `PCMHD_SINK_READY` e `pcm-multi-ch`
 sono invariati. Toolchain assente: `cargo test`, compilazione C e harness C non eseguiti in questa
 lane.
+
+### Aggiornamento alla revisione `dts-pcm-audioresample-push`
+
+Il test TV della build `0ffc14b0` (con trigger di override delle caps) ha negoziato 48000/8ch e il
+sink ha accettato la CAPS sostitutiva (`send_event=1`), ma l'app è terminata con **SIGABRT** subito
+dopo. Inviando addirittura una CAPS identica a quella in arrivo (senza `es` e senza campi carrier)
+l'app aborta comunque: la causa non è il contenuto delle caps, ma la **rientranza** — un evento CAPS
+viene spedito nel pad del sink dall'interno della sua stessa probe. Le build che non riscrivevano
+(`state=0`) non sono mai crashate.
+
+Nuova strategia: la riscrittura si sposta **a monte**, sul src pad dell'elemento `audioresample`
+(factory "audioresample", subito prima della coda audio e del renderer nella pipeline libpf):
+
+- probe generica sul pad `src`, maschera `0x40` (EVENT_DOWNSTREAM), installata sia da
+  `gst_element_factory_make` sia da `gst_element_factory_create` quando il carrier è armato; array di
+  al massimo 4 sonde, una per pad, con rimozione totale in `nj_pcmhd_disarm()`;
+- `on_resample_event()` riconosce `GstEventCaps`, richiede `audio/x-raw` S16LE/interleaved/8ch con
+  rate in {44100, 48000, 192000} e `es` non true, costruisce le caps carrier con
+  `carrier_caps_text()` (rispettando l'override del trigger `nativejelly-pcmhd-caps`), le invia con
+  `gst_pad_push_event()` dentro il guard `in_src_rewrite` e ritorna `PCMHD_PROBE_DROP` solo se il push
+  riesce; su fallimento ritorna `OK` e lascia l'originale;
+- log una volta per sessione: `session=N carrier caps pushed at audioresample rate=<rate>`;
+- il probe del sink **non spedisce più alcun evento**: se `is_our_pcm()` restituisce 1 (PCM ma non
+  carrier) chiama `refuse_carrier(session, "sink did not receive the carrier CAPS")` e ritorna OK;
+  se restituisce 2 verifica `pcm-multi-ch` e segnala la prontezza come prima.
+
+Nessun evento viene quindi immesso nel pad del sink dalla sua probe: niente rientranza e niente
+SIGABRT. Invariati: maschera `0x140` del sink, `PCMHD_CAPS`, dichiarazione del Load a 48 kHz,
+timeout, gate armed, divieto di feed e fail-closed.

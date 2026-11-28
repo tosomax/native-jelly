@@ -149,10 +149,24 @@ check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hoo
 check('sink accepts 44100/48000/192000 PCM but refuses other rates',
       'rate == 44100 || rate == 48000 || rate == 192000' in hook
       and '44100/48000/192000' in hook)
-check('harness covers rate rewrite and 96000 refusal',
-      'test_negotiated_rate_is_kept_in_carrier_caps' in harness
+check('harness covers audioresample push, 96000 refusal and sink refusal without send',
+      'test_audioresample_carrier_push' in harness
+      and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
+      and 'resample_factory' in harness
       and '{ 44100, 48000, 192000 }' in harness
-      and 'st.rate = 96000;' in harness)
+      and 'st.rate = 96000;' in harness
+      and 'test_sink_refuses_non_carrier_without_sending_an_event' in harness)
+check('rewrite is upstream: push on audioresample src pad, no send_event in any probe',
+      'SYM(push_event, "gst_pad_push_event")' in hook
+      and '#define PCMHD_SRC_PROBE_MASK 0x40u' in hook
+      and '#define PCMHD_SRC_PROBES_MAX 4' in hook
+      and 'static int on_resample_event(GstPad *pad, void *info, void *user)' in hook
+      and 'int ok = s.push_event(pad, sent);' in hook
+      and 'return PCMHD_PROBE_DROP;' in hook
+      and 'carrier caps pushed at audioresample rate=%d' in hook
+      and 's.send_event' not in hook[hook.index('static int on_resample_event('):]
+      and 'in_carrier' not in hook
+      and 'refuse_carrier(session, "sink did not receive the carrier CAPS")' in hook)
 check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
       'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
       and 'rate=(int)%d' in hook
@@ -160,9 +174,7 @@ check('carrier rewrite keeps the negotiated rate and sets the data clock separat
       and 'clock-x4=(boolean)true' in hook
       and 'es=(boolean)true' in hook
       and 'codec-str=(string)mat' in hook
-      and 's.caps_from_string(carrier_text)' in hook
-      and 'static _Atomic unsigned told_carrier_caps;' in hook
-      and 'carrier caps rate=%d data-rate=192000 clock-x4=1' in hook)
+      and 'carrier_caps_override(text, sizeof(text))' in hook)
 for const, value in (('PCMHD_EVENT_PROBE_MASK', '0x140u'),
                      ('PCMHD_PROBE_OK', '0'), ('PCMHD_PROBE_DROP', '1')):
     check(f'hook constant {const} = {value}', re.search(rf'#define {const} {re.escape(value)}\b', hook) is not None)

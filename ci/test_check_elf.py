@@ -500,32 +500,56 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("static const GstStructure *fake_event_get_structure(GstEvent *event)", harness)
         self.assertIn('"pad=sink type=other st=? t="', harness)
 
-    def test_carrier_rewrite_keeps_the_negotiated_rate_and_engine_declares_48k(self):
+    def test_carrier_rewrite_moves_to_audioresample_and_sink_refuses(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         engine = (ROOT / "rust-modules/src/player/engine.rs").read_text()
-        # The sink accepts 44.1/48/192 kHz but never changes the negotiated rate in the replacement.
-        self.assertIn("static int pcm_rate_ok(int rate)", hook)
+        # The rewrite now runs on the audioresample SRC pad: push + DROP there, never send_event
+        # into the sink pad from its own probe (that re-entered the probe and aborted the app).
+        self.assertIn("#define PCMHD_SRC_PROBE_MASK 0x40u", hook)
+        self.assertIn("#define PCMHD_SRC_PROBES_MAX 4", hook)
+        self.assertIn('SYM(push_event, "gst_pad_push_event")', hook)
+        self.assertIn("static int on_resample_event(GstPad *pad, void *info, void *user)", hook)
+        self.assertIn("static void install_src_probe_locked(GstElement *element, uint64_t session)", hook)
+        self.assertIn('strcmp(factory_name, "audioresample")', hook)
+        self.assertGreaterEqual(hook.count("install_src_probe_locked(element, session);"), 2)
+        start = hook.index("static int on_resample_event(")
+        end = hook.index("/* pcmhd_lock must be held. One entry per audioresample", start)
+        body = hook[start:end]
+        self.assertIn("if (in_src_rewrite)", body)
+        self.assertIn("int ok = s.push_event(pad, sent);", body)
+        self.assertIn("return PCMHD_PROBE_DROP;", body)
+        self.assertNotIn("s.send_event", body)
+        self.assertNotIn("get_peer", body)
+        self.assertIn('s.event_has_name(event, "GstEventCaps")', body)
+        self.assertIn('strcmp(name, "audio/x-raw")', body)
+        self.assertIn("pcm_rate_ok(rate)", body)
+        self.assertIn("carrier_caps_override(text, sizeof(text))", body)
+        self.assertIn("carrier_caps_text(rate, mask, text, sizeof(text))", body)
+        self.assertIn("carrier caps pushed at audioresample rate=%d", body)
+        # The sink probe only validates: state==1 is a fail-closed REFUSED, never a send.
+        sink_start = hook.index("static int on_event(")
+        self.assertNotIn("s.send_event", hook[sink_start:start])
+        self.assertNotIn("in_carrier", hook)
+        self.assertIn('refuse_carrier(session, "sink did not receive the carrier CAPS")', hook)
+        self.assertIn("nj_pcmhd_sink_ready(session);", hook[sink_start:start])
+        # Rewritten CAPS keeps the negotiated rate and adds the carrier fields.
         self.assertIn("rate == 44100 || rate == 48000 || rate == 192000", hook)
-        self.assertIn("static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)", hook)
         self.assertIn("rate=(int)%d", hook)
         self.assertIn("data-rate=(int)192000", hook)
         self.assertIn("clock-x4=(boolean)true", hook)
         self.assertIn("es=(boolean)true", hook)
         self.assertIn("codec-str=(string)mat", hook)
-        self.assertIn("s.caps_from_string(carrier_text)", hook)
-        self.assertIn("static _Atomic unsigned told_carrier_caps;", hook)
-        self.assertIn("carrier caps rate=%d data-rate=192000 clock-x4=1", hook)
-        self.assertIn("44100/48000/192000", hook)
         self.assertIn("PCMHD_CAPS", hook)  # kept as the 192 kHz reference constant
-        # Harness: 44100/48000/192000 rewritten, 96000 still refused, fields asserted.
-        self.assertIn("test_negotiated_rate_is_kept_in_carrier_caps", harness)
+        # Harness covers push/DROP, already-carrier, push failure, unsupported caps and disarm.
+        self.assertIn("test_audioresample_carrier_push", harness)
+        self.assertIn("static int fake_pad_push_event(GstPad *pad, GstEvent *event)", harness)
+        self.assertIn("resample_factory", harness)
         self.assertIn("{ 44100, 48000, 192000 }", harness)
         self.assertIn("st.rate = 96000;", harness)
-        self.assertIn("last_caps_string", harness)
-        self.assertIn('assert(strstr(last_caps_string, "data-rate=(int)192000"));', harness)
-        self.assertIn('snprintf(expected_log, sizeof(expected_log),', harness)
-        # The Load now declares 48 kHz (libpf's ceiling); the data clock stays 192 kHz via clock-x4.
+        self.assertIn("test_sink_refuses_non_carrier_without_sending_an_event", harness)
+        self.assertIn('assert(send_calls == 0 && refused_calls == 1', harness)
+        # The Load still declares 48 kHz (libpf's ceiling); the data clock stays 192 kHz.
         self.assertIn('"channelMode":"8-channel","layout":"interleaved","sampleRate":48', engine)
         self.assertIn('"sampleRate": 48, "bitsPerSample": 16', engine)
         self.assertIn("fn pcmhd_declares_eight_channels_at_48k_and_no_stereo_node()", engine)
