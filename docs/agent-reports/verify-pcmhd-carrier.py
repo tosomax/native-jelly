@@ -123,8 +123,11 @@ check('the 3 MB/s audio lane gets 4x its byte cap in this mode',
 check('engine widens the payload only under the mode and fails closed',
       'fn with_pcmhd_info(p: &str) -> Result<String' in engine
       and 'match with_pcmhd_info(&av)' in engine)
-check('the widened declaration is 8-channel 192 kHz',
-      '"channelMode":"8-channel"' in engine and '"sampleRate":192' in engine)
+check('the widened declaration is 8-channel 48 kHz (libpf ceiling; clock-x4 => 192 kHz data)',
+      '"channelMode":"8-channel"' in engine
+      and '"sampleRate":48' in engine
+      and '"sampleRate":192' not in engine
+      and '"sampleRate": 48' in engine)
 
 check('demuxer has its own PCMHD packer', 'crate::player::es_carrier::Pcmhd::default()' in feed)
 check('demuxer validates container and core timing', 'rate != 48_000' in feed and 'dts_core_timing(&core)' in feed)
@@ -143,6 +146,23 @@ cap_keys = [
 for key in cap_keys:
     check(f'hook caps carry {key}', key in hook)
 check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hook)
+check('sink accepts 44100/48000/192000 PCM but refuses other rates',
+      'rate == 44100 || rate == 48000 || rate == 192000' in hook
+      and '44100/48000/192000' in hook)
+check('harness covers rate rewrite and 96000 refusal',
+      'test_negotiated_rate_is_kept_in_carrier_caps' in harness
+      and '{ 44100, 48000, 192000 }' in harness
+      and 'st.rate = 96000;' in harness)
+check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
+      'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
+      and 'rate=(int)%d' in hook
+      and 'data-rate=(int)192000' in hook
+      and 'clock-x4=(boolean)true' in hook
+      and 'es=(boolean)true' in hook
+      and 'codec-str=(string)mat' in hook
+      and 's.caps_from_string(carrier_text)' in hook
+      and 'static _Atomic unsigned told_carrier_caps;' in hook
+      and 'carrier caps rate=%d data-rate=192000 clock-x4=1' in hook)
 for const, value in (('PCMHD_EVENT_PROBE_MASK', '0x140u'),
                      ('PCMHD_PROBE_OK', '0'), ('PCMHD_PROBE_DROP', '1')):
     check(f'hook constant {const} = {value}', re.search(rf'#define {const} {re.escape(value)}\b', hook) is not None)
@@ -272,49 +292,6 @@ check('harness exercises structure names, st= lines, vendor names and no-structu
       and 'GstEventLgPrivateVendorSpecificEvent' in harness
       and '"pad=sink type=other st=? t="' in harness
       and 'struct GstEvent {\n  GstStructure *structure;' in harness)
-check('appsrc src probe injects through the peer with mask 0x40 and a recursion guard',
-      'SYM(get_peer, "gst_pad_get_peer")' in hook
-      and 'SYM(send_event, "gst_pad_send_event")' in hook
-      and 'push_event' not in hook
-      and 'gst_pad_push_event' not in hook
-      and '#define PCMHD_SRC_PROBE_MASK 0x40u' in hook
-      and 'static __thread int in_src_rewrite;' in hook
-      and 's.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,' in hook
-      and 'static int on_src_event(GstPad *pad, void *info, void *user)' in hook
-      and hook.count('install_src_probe_locked(element, session);') >= 2)
-check('multiple appsrc pads keep separate probes, named in the log, and disarm clears all',
-      '#define PCMHD_SRC_PROBES_MAX 4' in hook
-      and 'static struct src_probe src_probes[PCMHD_SRC_PROBES_MAX];' in hook
-      and 'if (src_probes[i].pad == pad)' in hook
-      and 'src_probes_count >= PCMHD_SRC_PROBES_MAX' in hook
-      and 'appsrc source probe table full' in hook
-      and 'appsrc %s found: probe %lu on src pad' in hook
-      and 's.object_get_name ? s.object_get_name(element) : 0' in hook
-      and 'unsigned removed = src_probes_count;' in hook
-      and 'test_two_appsrc_probes_are_kept' in harness
-      and '"audio-app-es", "video-app-es"' in harness
-      and 'assert(src_probes_count == PCMHD_SRC_PROBES_MAX)' in harness)
-check('appsrc injects 192000/8ch into the peer, sets the appsrc caps property and releases the peer',
-      all(needle in hook for needle in (
-          'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'in_src_rewrite = 0;',
-          'GstPad *peer = s.get_peer(pad);', 'int ok = s.send_event(peer, sent);',
-          's.object_unref(peer)', 's.g_object_set(src_element, "caps", replacement, 0);',
-          'return PCMHD_PROBE_OK;',
-          's.event_has_name(event, "GstEventCaps")', 'strcmp(st_name, "audio/x-raw")',
-          'strcmp(format, "S16LE")', 'strcmp(layout, "interleaved")',
-          'channels != 8', 'rate == 192000', 'channel-mask=(bitmask)0x%llx',
-          's.caps_from_string(text)', 's.mini_object_unref(replacement)',
-          'appsrc peer unavailable; original preserved',
-          'appsrc caps via peer rate=%d->192000 channels=8 ok=%d'))
-      and 'appsrc caps rewrite refused' not in hook)
-check('harness covers peer injection, peer NULL, untouched caps, both factories and disarm',
-      'test_appsrc_caps_rewrite' in harness
-      and 'static GstPad *fake_get_peer(GstPad *pad)' in harness
-      and 'assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK)' in harness
-      and 'assert(send_calls == 0 && get_peer_calls == 0)' in harness
-      and 'audio_queue_pad.named.refs == 0' in harness
-      and 'gst_element_factory_create(&appsrc_factory, 0)' in harness
-      and 'assert(src_probes_count == 0 && appsrc_element.pad.probes == 0)' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

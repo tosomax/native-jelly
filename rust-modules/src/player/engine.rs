@@ -1190,7 +1190,7 @@ fn receiver_ready(caps: &nj_platform::devcaps::Caps, what: &str) -> bool {
 /// the IEC 61937 carrier of a DTS core. Declared as `DTS`, the C1 (webOS 6) refuses the Load with
 /// `601 Resource Allocation Error`. `sampleRate` is in kilohertz, the unit libpf matches it in.
 /// Spliced at the `provider` anchor like [`with_opus_info`]; any other declaration is unchanged.
-/// This is the SHIPPING shape: the dev-only 8-channel 192 kHz PCM carrier is
+/// This is the SHIPPING shape: the dev-only 8-channel 48 kHz PCM carrier is
 /// [`with_pcmhd_info`], applied on top of this node and never reachable without its trigger.
 fn with_iec_pcm_info(p: &str, audio: &str) -> String {
     if audio != "PCM" {
@@ -1203,8 +1203,10 @@ fn with_iec_pcm_info(p: &str, audio: &str) -> String {
     )
 }
 
-/// The webOS 25 **PCM carrier** declaration: the same `audio: PCM` Load, but 192 kHz / 8 channels
-/// S16LE, which is what the carrier's 98304-byte chunks are (`es_carrier::PCMHD_CHUNK`). `libpf`'s
+/// The webOS 25 **PCM carrier** declaration: the same `audio: PCM` Load, but 48 kHz / 8 channels
+/// S16LE — the only wide rate libpf can declare (`setPCMInfo` stops at 48 kHz). The sink receives
+/// the same negotiated rate with `clock-x4=true` and `data-rate=192000`, so the data clock is
+/// 192 kHz without resampling. 98304-byte chunks are `es_carrier::PCMHD_CHUNK`. `libpf`'s
 /// `setPCMinfo` reads `channelMode` as a name OR as `N-channel` via `sscanf("%2d-channel")`,
 /// verified statically (LUT @ 0x18218c, format @ 0x14bb58, repo report §4.3), and the resource
 /// calculator maps `audio/x-raw` to the absent `"pcm"` key, so the audio list is empty — no ADEC.
@@ -1214,7 +1216,7 @@ fn with_iec_pcm_info(p: &str, audio: &str) -> String {
 /// stereo declaration over a 6x wider feed is never an acceptable fallback.
 fn with_pcmhd_info(p: &str) -> Result<String, &'static str> {
     const STEREO: &str = r#""pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#;
-    const WIDE: &str = r#""pcmInfo":{"format":"S16LE","channelMode":"8-channel","layout":"interleaved","sampleRate":192,"bitsPerSample":16}"#;
+    const WIDE: &str = r#""pcmInfo":{"format":"S16LE","channelMode":"8-channel","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#;
     if p.matches(STEREO).count() != 1 || p.matches(WIDE).count() != 0 {
         return Err("PCM carrier payload must contain exactly one stereo pcmInfo and no wide node");
     }
@@ -1232,9 +1234,9 @@ fn with_pcmhd_info(p: &str) -> Result<String, &'static str> {
     }
     if contents.get("pcmInfo") != Some(&serde_json::json!({
         "format": "S16LE", "channelMode": "8-channel", "layout": "interleaved",
-        "sampleRate": 192, "bitsPerSample": 16
+        "sampleRate": 48, "bitsPerSample": 16
     })) {
-        return Err("PCM carrier payload pcmInfo did not become the exact 192 kHz/8-channel shape");
+        return Err("PCM carrier payload pcmInfo did not become the exact 48 kHz/8-channel shape");
     }
     Ok(replaced)
 }
@@ -1808,7 +1810,7 @@ fn start_bufferfeed_inner(
             // webOS 25: the C1's ioctl route does not exist (no `0x40285207` in its libraries),
             // so the same bursts go out as raw PCM that `audiosink` takes for a bitstream. Dev
             // trigger only; a diagnostic force trigger may bypass the firmware-major gate, never
-            // the receiver, sample rate or CAPS handshake. The Load transform below is PCM 192k/8ch.
+            // the receiver, sample rate or CAPS handshake. The Load transform below is PCM 48k/8ch.
             // `docs/agent-reports/es-carrier-webos25.md` §4.3-5 is the evidence.
             let pcmhd = dts_iec && pcmhd_firmware_ok && pcmhd_requested && sample_rate == 48_000;
             pcmhd_start.set(pcmhd);
@@ -1838,7 +1840,7 @@ fn start_bufferfeed_inner(
             #[cfg(feature = "devtriggers")]
             {
                 if pcmhd {
-                    log("start_bufferfeed: PCM carrier armed by /tmp/nativejelly-pcmhd: Load declares PCM S16LE 192 kHz 8 ch; demuxer feeds 98304-byte IEC 61937 chunks every 32 ms");
+                    log("start_bufferfeed: PCM carrier armed by /tmp/nativejelly-pcmhd: Load declares PCM S16LE 48 kHz 8 ch; demuxer feeds 98304-byte IEC 61937 chunks every 32 ms");
                 }
             }
             let ac = if carrier || truehd { "AC3 PLUS" } else if dts_iec { "PCM" } else { ac };
@@ -1875,7 +1877,7 @@ fn start_bufferfeed_inner(
                 payload
             } else if pcmhd {
                 // The webOS 25 PCM carrier is the one declaration `build_av_payload` cannot
-                // express: `audio: PCM` plus the 192 kHz / 8-channel pcmInfo libpf parses with
+                // express: `audio: PCM` plus the 48 kHz / 8-channel pcmInfo libpf parses with
                 // `sscanf("%2d-channel")` (`docs/agent-reports/es-carrier-webos25.md` §4.3).
                 match with_pcmhd_info(&av) {
                     Ok(payload) => payload,
@@ -6201,7 +6203,7 @@ mod sink_envelope_tests {
     /// are. A miss here is silent (the decoder plays raw PCM), so the fields are asserted one by
     /// one and the stereo node must be gone.
     #[test]
-    fn pcmhd_declares_eight_channels_at_192k_and_no_stereo_node() {
+    fn pcmhd_declares_eight_channels_at_48k_and_no_stereo_node() {
         let ps = crate::route::PlaybackSession::IDLE;
         let stereo = build_av_payload(&ps, "H264", "PCM", ENVELOPE_FHD60);
         let wide = with_pcmhd_info(&stereo).unwrap();
@@ -6210,7 +6212,7 @@ mod sink_envelope_tests {
         assert_eq!(contents["codec"]["audio"], "PCM");
         assert_eq!(contents["pcmInfo"], serde_json::json!({
             "format": "S16LE", "channelMode": "8-channel", "layout": "interleaved",
-            "sampleRate": 192, "bitsPerSample": 16
+            "sampleRate": 48, "bitsPerSample": 16
         }));
         assert!(!wide.contains(r#""channelMode":"stereo""#), "the stereo node must not survive");
     }
@@ -6223,7 +6225,7 @@ mod sink_envelope_tests {
         assert!(with_pcmhd_info(&stereo.replace(node, "")).is_err(), "missing node");
         assert!(with_pcmhd_info(&stereo.replace(node, &format!("{node},{node}"))).is_err(), "duplicate node");
         assert!(with_pcmhd_info("{").is_err(), "malformed JSON");
-        assert!(with_pcmhd_info(&stereo.replace(node, &node.replace("stereo", "8-channel").replace("sampleRate\":48", "sampleRate\":192"))).is_err(), "already wide");
+        assert!(with_pcmhd_info(&stereo.replace(node, &node.replace("stereo", "8-channel"))).is_err(), "already wide");
     }
 
     #[test]
