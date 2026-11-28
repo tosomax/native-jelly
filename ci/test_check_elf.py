@@ -294,8 +294,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("s.event_has_name", hook)
         self.assertIn('SYM(event_has_name, "gst_event_has_name")', hook)
         self.assertIn('SYM(event_get_structure, "gst_event_get_structure")', hook)
-        self.assertIn('SYM(push_event, "gst_pad_push_event")', hook)
-        self.assertIn("typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);", hook)
+        self.assertIn('SYM(get_peer, "gst_pad_get_peer")', hook)
+        self.assertIn("typedef GstPad *(*pad_get_peer_fn)(GstPad *);", hook)
         self.assertIn("#define PCMHD_SRC_PROBE_MASK 0x40u", hook)
         self.assertIn("static __thread int in_src_rewrite;", hook)
         self.assertNotIn('dlsym(gst, "gst_event_get_type")', hook)
@@ -349,7 +349,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn('session=1 pcm-multi-ch before=0', harness)
         self.assertIn('session=1 caps parent=lgaudiorender0', harness)
         self.assertIn('element.name = "lgaudiorender0"', harness)
-        self.assertIn("static int fake_pad_push_event(GstPad *pad, GstEvent *event)", harness)
+        self.assertIn("static GstPad *fake_get_peer(GstPad *pad)", harness)
         self.assertIn('static GstElementFactory appsrc_factory', harness)
 
     def test_hook_diagnostics_reach_the_event_log_and_are_bounded(self):
@@ -527,15 +527,19 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("appsrc %s found: probe %lu on src pad", hook)
         self.assertIn("s.object_get_name ? s.object_get_name(element) : 0", hook)
         self.assertIn("unsigned removed = src_probes_count;", hook)
-        # The rewrite uses push (send fails on a src pad), a thread-local guard, and DROP.
+        # The verified route is peer injection with gst_pad_send_event(): no push on our pad,
+        # no DROP, and the peer reference is released. libpf's probe on the src pad is bypassed.
         start = hook.index("static int on_src_event(")
         end = hook.index("/* pcmhd_lock must be held. Each appsrc", start)
         body = hook[start:end]
+        self.assertNotIn("push_event", body)
+        self.assertNotIn("return PCMHD_PROBE_DROP;", body)
         self.assertIn("if (in_src_rewrite)", body)
         self.assertIn("in_src_rewrite = 1;", body)
-        self.assertIn("int ok = s.push_event(pad, sent);", body)
         self.assertIn("in_src_rewrite = 0;", body)
-        self.assertIn("return PCMHD_PROBE_DROP;", body)
+        self.assertIn("GstPad *peer = s.get_peer(pad);", body)
+        self.assertIn("int ok = s.send_event(peer, sent);", body)
+        self.assertIn("s.object_unref(peer)", body)
         self.assertIn('s.event_has_name(event, "GstEventCaps")', body)
         self.assertIn('strcmp(st_name, "audio/x-raw")', body)
         self.assertIn('strcmp(format, "S16LE")', body)
@@ -545,21 +549,23 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn('channel-mask=(bitmask)0x%llx', body)
         self.assertIn("s.caps_from_string(text)", body)
         self.assertIn("s.mini_object_unref(replacement)", body)
-        self.assertIn("appsrc capsflex rate=%d->192000 channels=8", body)
-        self.assertIn("appsrc caps rewrite refused; original preserved", body)
+        self.assertIn("appsrc peer unavailable; original preserved", body)
+        self.assertIn("appsrc caps via peer rate=%d->192000 channels=8 ok=%d", body)
+        self.assertIn("return PCMHD_PROBE_OK;", body)
         # The sink fail-closed path must be untouched by this patch.
         self.assertIn("nj_pcmhd_sink_ready(session);", hook[hook.index("static int on_event("):start])
         self.assertIn('PCMHD_CAPS', hook)
-        # Harness coverage: success/DROP, refused push, untouched non-audio/wrong-rate cases,
-        # nested re-entry guard, both factory callsites and disarm.
+        # Harness coverage: peer send, OK return, no push, peer NULL, unref, untouched caps,
+        # once-per-session log, both factory callsites and disarm.
         self.assertIn("test_appsrc_caps_rewrite", harness)
         self.assertIn("install_appsrc_for_test", harness)
         self.assertIn("invoke_src_event", harness)
-        self.assertIn("src_push_result", harness)
         self.assertIn("last_caps_string", harness)
-        self.assertIn('assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP)', harness)
-        self.assertIn('assert(src_push_calls == 2)', harness)
-        self.assertIn('assert(src_push_calls == 0)', harness)
+        self.assertIn('assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK)', harness)
+        self.assertIn('assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0)', harness)
+        self.assertIn('assert(send_calls == 0 && get_peer_calls == 0)', harness)
+        self.assertIn('strstr(hook_log_blob, "appsrc peer unavailable; original preserved")', harness)
+        self.assertIn('count_needles(hook_log_blob, "appsrc caps via peer") == 1', harness)
         self.assertIn("gst_element_factory_create(&appsrc_factory, 0)", harness)
         self.assertIn('assert(src_probes_count == 0 && appsrc_element.pad.probes == 0)', harness)
         self.assertIn("test_two_appsrc_probes_are_kept", harness)

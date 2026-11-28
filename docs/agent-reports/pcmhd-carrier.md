@@ -246,8 +246,8 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - `replacement carrier CAPS accepted downstream (send_event=1); original dropped`;
 - `session=N appsrc <nome-elemento> found: probe … on src pad` per ogni appsrc osservato
   (es. `audio-app-es` e `video-app-es`) e, una volta per sessione,
-  `session=N appsrc capsflex rate=<vecchio>->192000 channels=8`; su rifiuto del push,
-  `session=N appsrc caps rewrite refused; original preserved`;
+  `session=N appsrc caps via peer rate=<vecchio>->192000 channels=8 ok=<0|1>`; se il pad non ha peer,
+  `session=N appsrc peer unavailable; original preserved`;
 - oppure `REFUSED ... pcm-multi-ch not true on CAPS` (con evento originale preservato).
 
 La riga di accettazione dimostra il ritorno del downstream, non che il parser LG abbia decodificato
@@ -619,3 +619,31 @@ La logica di `on_src_event()` è invariata (solo CAPS audio S16LE/interleaved/8c
 da 192000, push con guard anti-ricorsione, DROP su successo) e il log `appsrc capsflex …` resta una
 volta per sessione tramite il contatore atomico esistente. Nessuna modifica al percorso del sink,
 `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed, fail-closed o divieto di feed.
+
+### Aggiornamento alla revisione `dts-pcm-peer-inject` (correzione finale)
+
+Il test TV della build `1922d253` ha mostrato `appsrc capsflex rate=44100->192000` ma il sink ha
+continuato a negoziare 44100: esiste una probe di libpf sul pad `audio-app-es:src` che droppa gli
+eventi sticky, quindi l'evento spinto sul nostro stesso pad viene scartato e GStreamer ripresenta
+l'originale. Impostare la proprietà `caps` dell'appsrc non risolve: la CAPS generata passa dalla
+stessa catena di probe.
+
+La verifica sull'host (GStreamer 1.28.9) con una probe che droppa le caps ha stabilito che funziona
+inviare la CAPS sostitutiva al **peer** del pad (`audio-queue:sink`) con `gst_pad_send_event()`.
+
+Modifiche alla sola probe sorgente:
+
+- `gst_pad_get_peer` aggiunto come SYM obbligatorio; `gst_pad_push_event` rimosso (non più usato);
+- `on_src_event()` costruisce la caps 192000 come prima, ottiene il peer con `gst_pad_get_peer`,
+  invia l'evento con `gst_pad_send_event(peer, event)` dentro il guard `in_src_rewrite`, rilascia
+  sia il peer (`gst_object_unref`) sia la caps (`gst_mini_object_unref`);
+- se il peer manca: log `appsrc peer unavailable; original preserved` e ritorno OK;
+- log una sola volta per sessione: `session=N appsrc caps via peer rate=<vecchio>->192000 channels=8
+  ok=<0|1>`;
+- **nessun DROP e nessun push sul proprio pad**: la probe restituisce sempre `PCMHD_PROBE_OK`,
+  lasciando passare l'evento originale. Le caps 192k arrivano al sink dal peer seguendo il percorso
+  normale, aggirando la probe di libpf.
+
+Nessuna modifica al percorso del sink, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
+fail-closed o divieto di feed prima di `PCMHD_SINK_READY`. I simboli `gst_pad_get_peer`,
+`gst_pad_send_event` e `gst_object_unref` sono presenti nella libgstreamer 1.24 del TV.

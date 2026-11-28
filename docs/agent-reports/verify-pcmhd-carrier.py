@@ -272,8 +272,11 @@ check('harness exercises structure names, st= lines, vendor names and no-structu
       and 'GstEventLgPrivateVendorSpecificEvent' in harness
       and '"pad=sink type=other st=? t="' in harness
       and 'struct GstEvent {\n  GstStructure *structure;' in harness)
-check('appsrc src probe uses gst_pad_push_event, mask 0x40 and a recursion guard',
-      'SYM(push_event, "gst_pad_push_event")' in hook
+check('appsrc src probe injects through the peer with mask 0x40 and a recursion guard',
+      'SYM(get_peer, "gst_pad_get_peer")' in hook
+      and 'SYM(send_event, "gst_pad_send_event")' in hook
+      and 'push_event' not in hook
+      and 'gst_pad_push_event' not in hook
       and '#define PCMHD_SRC_PROBE_MASK 0x40u' in hook
       and 'static __thread int in_src_rewrite;' in hook
       and 's.add_probe(pad, PCMHD_SRC_PROBE_MASK, on_src_event,' in hook
@@ -291,21 +294,24 @@ check('multiple appsrc pads keep separate probes, named in the log, and disarm c
       and 'test_two_appsrc_probes_are_kept' in harness
       and '"audio-app-es", "video-app-es"' in harness
       and 'assert(src_probes_count == PCMHD_SRC_PROBES_MAX)' in harness)
-check('appsrc rewrite forces 192000/8ch with DROP and preserves the original on refusal',
+check('appsrc injects 192000/8ch into the peer, never drops and releases the peer',
       all(needle in hook for needle in (
-          'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'int ok = s.push_event(pad, sent);',
-          'in_src_rewrite = 0;', 'return PCMHD_PROBE_DROP;',
-          's.event_has_name(event, "GstEventCaps")', 'strcmp(format, "S16LE")',
-          'strcmp(layout, "interleaved")', 'channels != 8', 'rate == 192000',
-          'channel-mask=(bitmask)0x%llx', 's.caps_from_string(text)',
-          's.mini_object_unref(replacement)',
-          'appsrc capsflex rate=%d->192000 channels=8',
-          'appsrc caps rewrite refused; original preserved')))
-check('harness covers appsrc rewrite, refusal, untouched caps, both factories and disarm',
+          'if (in_src_rewrite)', 'in_src_rewrite = 1;', 'in_src_rewrite = 0;',
+          'GstPad *peer = s.get_peer(pad);', 'int ok = s.send_event(peer, sent);',
+          's.object_unref(peer)', 'return PCMHD_PROBE_OK;',
+          's.event_has_name(event, "GstEventCaps")', 'strcmp(st_name, "audio/x-raw")',
+          'strcmp(format, "S16LE")', 'strcmp(layout, "interleaved")',
+          'channels != 8', 'rate == 192000', 'channel-mask=(bitmask)0x%llx',
+          's.caps_from_string(text)', 's.mini_object_unref(replacement)',
+          'appsrc peer unavailable; original preserved',
+          'appsrc caps via peer rate=%d->192000 channels=8 ok=%d'))
+      and 'appsrc caps rewrite refused' not in hook)
+check('harness covers peer injection, peer NULL, untouched caps, both factories and disarm',
       'test_appsrc_caps_rewrite' in harness
-      and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
-      and 'assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP)' in harness
-      and 'assert(src_push_calls == 0)' in harness
+      and 'static GstPad *fake_get_peer(GstPad *pad)' in harness
+      and 'assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK)' in harness
+      and 'assert(send_calls == 0 && get_peer_calls == 0)' in harness
+      and 'audio_queue_pad.named.refs == 0' in harness
       and 'gst_element_factory_create(&appsrc_factory, 0)' in harness
       and 'assert(src_probes_count == 0 && appsrc_element.pad.probes == 0)' in harness)
 check('probe counts total/caps/stream-start/flush events',

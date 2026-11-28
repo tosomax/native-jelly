@@ -88,7 +88,9 @@ typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
-typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);
+/* The appsrc src pad is also watched by a libpf probe that drops sticky events. Sending the
+ * replacement to the PEER (downstream sink pad) bypasses that probe and reaches the real chain. */
+typedef GstPad *(*pad_get_peer_fn)(GstPad *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -123,7 +125,7 @@ struct syms {
   add_probe_fn add_probe;
   remove_probe_fn remove_probe;
   send_event_fn send_event;
-  pad_push_event_fn push_event;
+  pad_get_peer_fn get_peer;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -158,7 +160,7 @@ static unsigned src_probes_count;
 static uint64_t probe_installed_ms;
 static uint64_t probe_session;
 static __thread int in_carrier;
-/* gst_pad_push_event() re-enters the same probe; this guard stops the nested CAPS rewriting itself. */
+/* Defensive guard: the peer send must never be able to start a nested rewrite. */
 static __thread int in_src_rewrite;
 /* Real gst_element_factory_make may implement itself by calling gst_element_factory_create. Such a
  * nested create is an implementation detail of MAKE, not a libpf callsite: it must be forwarded
@@ -170,7 +172,7 @@ static _Atomic unsigned told_rewrite;
 static _Atomic unsigned told_refused;
 /* The CAPS-time parent name is logged once per installation, not once per event. */
 static _Atomic unsigned told_parent;
-/* The appsrc capsflex line is also once per installation. */
+/* The appsrc peer-injection line is also once per installation. */
 static _Atomic unsigned told_appsrc;
 /* Entry counts are deliberately process-lifetime: the Rust refusal line must be able to say the
  * wrappers were NEVER entered even when every log file is missing. */
@@ -491,8 +493,8 @@ static int resolve_probe_locked(void) {
   SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
-  /* On a src pad gst_pad_send_event() fails ("wrong direction"); push is the public counterpart. */
-  SYM(push_event, "gst_pad_push_event");
+  /* Peer injection reaches the downstream chain without passing the libpf probe on our src pad. */
+  SYM(get_peer, "gst_pad_get_peer");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -718,16 +720,18 @@ static int on_event(GstPad *pad, void *info, void *user) {
 /* appsrc src pad: force the whole audio chain to negotiate 192 kHz. libpf's pcmInfo.sampleRate is
  * interpreted in kHz with a table stopping at 48, so the Load can never declare 192000; rewriting
  * only the sink CAPS would make audioresample0 convert and destroy the IEC 61937 bitstream.
- * gst_pad_push_event() is required here (send_event fails on a src pad) and re-enters this probe,
- * hence the thread-local guard. A successful push is followed by DROP so the original 44100 CAPS
- * cannot win. Nothing here signals sink readiness or relaxes the carrier validation. */
+ * libpf also installs a probe on this very src pad that drops sticky CAPS: pushing the replacement
+ * here (or setting the appsrc "caps" property) loses it. Sending it to the PEER downstream pad
+ * with gst_pad_send_event() reaches the normal chain (verified on host with that dropping probe).
+ * The original event is NEVER dropped: the probe always returns OK. Nothing here signals sink
+ * readiness or relaxes the carrier validation. */
 static int on_src_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
   if (in_src_rewrite)
     return PCMHD_PROBE_OK;
   if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
     return PCMHD_PROBE_OK;
-  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.push_event)
+  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.get_peer || !s.send_event)
     return PCMHD_PROBE_OK;
   GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
   if (!event || !s.event_has_name(event, "GstEventCaps"))
@@ -772,25 +776,29 @@ static int on_src_event(GstPad *pad, void *info, void *user) {
              (unsigned long long)session);
     return PCMHD_PROBE_OK;
   }
+  GstPad *peer = s.get_peer(pad);
+  if (!peer) {
+    s.mini_object_unref(replacement);
+    sink_log("session=%llu appsrc peer unavailable; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
   GstEvent *sent = s.event_new_caps(replacement);
   s.mini_object_unref(replacement);
   if (!sent) {
+    s.object_unref(peer);
     sink_log("session=%llu appsrc event_new_caps failed; original preserved",
              (unsigned long long)session);
     return PCMHD_PROBE_OK;
   }
   in_src_rewrite = 1;
-  int ok = s.push_event(pad, sent);
+  int ok = s.send_event(peer, sent);
   in_src_rewrite = 0;
-  if (!ok) {
-    sink_log("session=%llu appsrc caps rewrite refused; original preserved",
-             (unsigned long long)session);
-    return PCMHD_PROBE_OK;
-  }
+  s.object_unref(peer); /* gst_pad_get_peer returns a full reference */
   if (atomic_fetch_add_explicit(&told_appsrc, 1, memory_order_relaxed) == 0)
-    sink_log("session=%llu appsrc capsflex rate=%d->192000 channels=8",
-             (unsigned long long)session, rate);
-  return PCMHD_PROBE_DROP;
+    sink_log("session=%llu appsrc caps via peer rate=%d->192000 channels=8 ok=%d",
+             (unsigned long long)session, rate, ok);
+  return PCMHD_PROBE_OK;
 }
 
 /* pcmhd_lock must be held. Each appsrc "src" pad owns one entry; reinstalling the same pad replaces

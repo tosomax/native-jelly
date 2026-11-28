@@ -121,11 +121,12 @@ static int send_result;
 static int send_calls;
 static int nested_return;
 static GstEvent *last_sent;
-/* appsrc src-pad rewrite fixtures. */
-static int src_push_result;
-static int src_push_calls;
-static GstEvent *last_pushed_event;
-static GstPad *last_push_pad;
+/* appsrc peer-injection fixtures. libpf's own probe would drop CAPS on the src pad, so the hook
+ * sends the replacement to the downstream peer instead. */
+static GstPad audio_queue_pad;
+static int peer_missing;
+static int get_peer_calls;
+static GstPad *last_send_pad;
 static char last_caps_string[512];
 static GstStructure appsrc_replacement_structure;
 static GstCaps appsrc_replacement_caps = { &appsrc_replacement_structure };
@@ -223,6 +224,7 @@ static void fake_remove_probe(GstPad *pad, unsigned long id) {
 static int fake_send_event(GstPad *pad, GstEvent *event) {
   send_calls++;
   last_sent = event;
+  last_send_pad = pad;
   if (send_result && pad->callback) {
     FakeProbeInfo info = { event };
     nested_return = pad->callback(pad, &info, pad->user);
@@ -230,17 +232,14 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
   return send_result;
 }
 
-/* gst_pad_push_event() on the appsrc src pad re-enters the probe; a single nested call is expected.
- * The hook's in_src_rewrite guard must stop that nested call from pushing again. */
-static int fake_pad_push_event(GstPad *pad, GstEvent *event) {
-  src_push_calls++;
-  last_pushed_event = event;
-  last_push_pad = pad;
-  if (pad->callback) {
-    FakeProbeInfo info = { event };
-    pad->callback(pad, &info, pad->user);
-  }
-  return src_push_result;
+/* gst_pad_get_peer returns a full reference, which the hook must release. The peer is the sink pad
+ * of the next element (audio-queue:sink) and has no probe of ours attached. */
+static GstPad *fake_get_peer(GstPad *pad) {
+  get_peer_calls++;
+  if (!pad || peer_missing)
+    return 0;
+  audio_queue_pad.named.refs++;
+  return &audio_queue_pad;
 }
 
 /* The nested replacement CAPS carries a GstEventCaps structure, like the real gst_event_new_caps. */
@@ -266,7 +265,7 @@ static GstCaps *fake_caps_from_string(const char *caps) {
   snprintf(last_caps_string, sizeof(last_caps_string), "%s", caps ? caps : "");
   if (!strcmp(caps, PCMHD_CAPS))
     return &carrier_caps;
-  /* The appsrc capsflex replacement: parse the fields the hook is required to write. */
+  /* The appsrc peer-injection replacement: parse the fields the hook is required to write. */
   if (strstr(caps, "rate=(int)192000") && strstr(caps, "channels=(int)8")
       && strstr(caps, "format=(string)S16LE") && strstr(caps, "layout=(string)interleaved")) {
     base_caps(&appsrc_replacement_structure, 1);
@@ -377,7 +376,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_add_probe", fake_add_probe);
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
-  SYM("gst_pad_push_event", fake_pad_push_event);
+  SYM("gst_pad_get_peer", fake_get_peer);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
@@ -455,10 +454,11 @@ static void reset(void) {
   send_calls = 0;
   nested_return = -1;
   last_sent = 0;
-  src_push_result = 1;
-  src_push_calls = 0;
-  last_pushed_event = 0;
-  last_push_pad = 0;
+  last_send_pad = 0;
+  memset(&audio_queue_pad, 0, sizeof(audio_queue_pad));
+  audio_queue_pad.named.name = "audio-queue:sink";
+  peer_missing = 0;
+  get_peer_calls = 0;
   last_caps_string[0] = 0;
   memset(&appsrc_replacement_structure, 0, sizeof(appsrc_replacement_structure));
   reset_counters_locked();
@@ -882,34 +882,50 @@ static void test_structure_name_classification_and_log(void) {
 static void test_appsrc_caps_rewrite(void) {
   GstStructure st;
 
-  /* 44100/8ch S16LE interleaved with a mask: pushed as 192000, original dropped. */
+  /* 44100/8ch S16LE interleaved: the replacement goes to the downstream PEER with send_event,
+   * the original is passed through (OK, never DROP) and the peer reference is released. */
   reset();
   install_appsrc_for_test();
-  base_caps(&st, 1);
-  st.rate = 44100;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(src_push_calls == 1 && last_push_pad == src_probes[0].pad && last_pushed_event);
-  assert(strstr(last_caps_string, "rate=(int)192000"));
-  assert(strstr(last_caps_string, "channels=(int)8"));
-  assert(strstr(last_caps_string, "channel-mask=(bitmask)0xc3f"));
-  assert(strstr(hook_log_blob, "appsrc capsflex rate=44100->192000 channels=8"));
-  assert(ready_calls == 0 && refused_calls == 0); /* no sink handshake/feed change */
-
-  /* A second CAPS still rewrites but the diagnostic line is once per session. */
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(src_push_calls == 2); /* the nested re-entry did NOT push a third event */
-  assert(count_needles(hook_log_blob, "appsrc capsflex") == 1);
-  nj_pcmhd_disarm();
-  assert(src_probes_count == 0 && appsrc_element.pad.probes == 0);
-
-  /* A refused push preserves the original event (OK, no DROP). */
-  reset();
-  install_appsrc_for_test();
-  src_push_result = 0;
   base_caps(&st, 1);
   st.rate = 44100;
   assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(strstr(hook_log_blob, "appsrc caps rewrite refused; original preserved"));
+  assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent);
+  assert(last_sent->caps == &appsrc_replacement_caps);
+  assert(last_sent->caps->structure->rate == 192000);
+  assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(strstr(last_caps_string, "rate=(int)192000"));
+  assert(strstr(last_caps_string, "channels=(int)8"));
+  assert(strstr(last_caps_string, "channel-mask=(bitmask)0xc3f"));
+  assert(strstr(hook_log_blob, "appsrc caps via peer rate=44100->192000 channels=8 ok=1"));
+  assert(ready_calls == 0 && refused_calls == 0); /* no sink handshake/feed change */
+
+  /* A second CAPS still injects to the peer but the diagnostic line is once per session. */
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
+  assert(count_needles(hook_log_blob, "appsrc caps via peer") == 1);
+  nj_pcmhd_disarm();
+  assert(src_probes_count == 0 && appsrc_element.pad.probes == 0);
+
+  /* No peer: preserve the original, log the reason, send nothing. */
+  reset();
+  install_appsrc_for_test();
+  peer_missing = 1;
+  base_caps(&st, 1);
+  st.rate = 44100;
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 0 && get_peer_calls == 1);
+  assert(strstr(hook_log_blob, "appsrc peer unavailable; original preserved"));
+  nj_pcmhd_disarm();
+
+  /* A refused peer send is logged with ok=0 but still returns OK. */
+  reset();
+  install_appsrc_for_test();
+  send_result = 0;
+  base_caps(&st, 1);
+  st.rate = 44100;
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(strstr(hook_log_blob, "appsrc caps via peer rate=44100->192000 channels=8 ok=0"));
   nj_pcmhd_disarm();
 
   /* Non-audio, wrong channels and an already-192000 caps are untouched. */
@@ -919,7 +935,7 @@ static void test_appsrc_caps_rewrite(void) {
   st.rate = 44100;
   st.name = "video/x-raw";
   assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(src_push_calls == 0);
+  assert(send_calls == 0 && get_peer_calls == 0);
 
   reset();
   install_appsrc_for_test();
@@ -927,14 +943,14 @@ static void test_appsrc_caps_rewrite(void) {
   st.rate = 44100;
   st.channels = 6;
   assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(src_push_calls == 0);
+  assert(send_calls == 0 && get_peer_calls == 0);
 
   reset();
   install_appsrc_for_test();
   base_caps(&st, 1);
   st.rate = 192000;
   assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(src_push_calls == 0);
+  assert(send_calls == 0 && get_peer_calls == 0);
   nj_pcmhd_disarm();
 
   /* No channel-mask field: the replacement omits it rather than inventing one. */
@@ -943,8 +959,8 @@ static void test_appsrc_caps_rewrite(void) {
   base_caps(&st, 1);
   st.rate = 44100;
   st.channel_mask = 0;
-  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(!strstr(last_caps_string, "channel-mask"));
+  assert(invoke_src_event(src_probes[0].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && !strstr(last_caps_string, "channel-mask"));
   nj_pcmhd_disarm();
 
   /* The appsrc probe is installed through factory_create too, then removed by disarm. */
@@ -983,14 +999,14 @@ static void test_two_appsrc_probes_are_kept(void) {
   assert(appsrc_element.pad.probes == 1);
   assert(find_src_probe(&appsrc_video_element.pad) >= 0);
 
-  /* Both probes still rewrite their own src pad. */
+  /* Both probes still inject a 192k CAPS to the downstream peer, never to their own pad. */
   base_caps(&st, 1);
   st.rate = 44100;
-  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(last_push_pad == &appsrc_element.pad);
+  assert(invoke_src_event(src_probes[audio_slot].pad, "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(last_send_pad == &audio_queue_pad && last_sent->caps->structure->rate == 192000);
   assert(invoke_src_event(src_probes[find_src_probe(&appsrc_video_element.pad)].pad,
-                          "GstEventCaps", &st) == PCMHD_PROBE_DROP);
-  assert(last_push_pad == &appsrc_video_element.pad);
+                          "GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(last_send_pad == &audio_queue_pad && audio_queue_pad.named.refs == 0);
 
   /* A fifth distinct appsrc cannot displace the four installed probes. */
   assert(gst_element_factory_make("appsrc", 0) == &appsrc_elements[2]);
