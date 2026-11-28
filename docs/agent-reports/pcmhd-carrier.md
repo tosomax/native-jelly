@@ -126,17 +126,21 @@ caps carrier.
 La revisione non legge più `GstPadProbeInfo.data` o `GstEvent.type` a offset hard-coded. Usa:
 
 - `gst_pad_probe_info_get_event()`;
-- il **GType concreto** letto dal primo campo pubblico di `GstMiniObject` (`*(GType *)event`) e
-  trasformato in nome classe con `g_type_name()` di libgobject, simbolo **obbligatorio**: se manca,
-  la probe non viene armata. `gst_event_get_type()` in GStreamer 1.x è la funzione GType della classe,
-  non l'accessor del tipo evento — passarla a `gst_event_type_get_name()` produceva `unknown` anche
-  per un CAPS reale. `gst_event_has_name()` è stato **rimosso**: su GStreamer 1.28.9 confronta il
-  **nome della struttura** dell'evento (struttura a offset privato) e ritorna FALSE se la struttura
-  è NULL — le CAPS possono non averla, quindi `has_name(event,"caps")` non riconosce le CAPS.
-  Nessun enum numerico, nessun offset di `GstEvent`, `GstPadProbeInfo` o `GTypeInstance`, e nessun
+- `gst_event_has_name()` (simbolo **obbligatorio**): confronta il **nome della struttura**
+  dell'evento. Su GStreamer 1.28.9 quel nome è in stile classe (`GstEventCaps`,
+  `GstEventStreamStart`, ..., con `GstEventQOS` in maiuscolo), non il nome minuscolo del tipo.
+  Ogni tipo noto prova prima il nome stile classe e poi, per compatibilità, quello minuscolo.
+  `flush-start` ed `eos` non hanno struttura e restano quindi `other` — documentato, non aggirato.
+  `gst_event_get_type()` in GStreamer 1.x è la funzione GType della classe, non l'accessor del tipo
+  evento — passarla a `gst_event_type_get_name()` produceva `unknown` anche per un CAPS reale.
+  Nessun GType letto dall'oggetto (`g_type_name(*(GType *)event)` restituisce sempre `GstEvent`),
+  nessun enum numerico, nessun offset di `GstEvent`, `GstPadProbeInfo` o `GTypeInstance`, e nessun
   accessore del tipo della probe: `gst_pad_probe_info_type` non esiste e
   `gst_pad_probe_info_get_type` esiste solo da GStreamer 1.28. La maschera `0x140` garantisce che la
   callback riceva solo eventi downstream/flush (nessun warning `GST_IS_EVENT` nel run TV);
+- `gst_event_get_structure()` (simbolo **obbligatorio**) + `gst_structure_get_name()` per il campo
+  `st=` della riga `EVENT`: il nome grezzo della struttura è visibile anche per eventi proprietari
+  LG non mappati, oppure `?` se la struttura manca;
 - `gst_object_get_name()` anche per il nome del pad nelle righe `EVENT`: la copia restituita viene
   liberata con `g_free` di libglib, risolto come simbolo **opzionale**; se manca, il nome resta
   vivo per la durata del log (al massimo 64 righe per sessione) invece di usare un allocator ipotetico;
@@ -221,16 +225,17 @@ Il prefisso `pcmhd-sink:` distingue queste righe dal resto del log eventi.
 - `symbols resolved through public GStreamer/GObject APIs`;
 - `audiosink found: probe ...` (solo probe; nessuna verifica della proprietà a questo punto) e
   `probe installed at <ms>`;
-- `EVENT session=N pad=<nome-pad> type=<etichetta> gtype=<classe> t=<ms>` per ogni evento che
+- `EVENT session=N pad=<nome-pad> type=<etichetta> st=<nome-struttura> t=<ms>` per ogni evento che
   raggiunge la probe, fino a 64 righe per sessione, poi una sola riga
   `EVENT session=N suppressed after 64 events`. `<etichetta>` è stabile (`caps`, `stream-start`,
-  `segment`, `eos`, `flush-start`, `flush-stop`, `tag`, `latency`, `reconfigure`, `gap`, `qos`,
-  `seek`, `navigation`, `step`, `toc`, `protection`, `stream-collection`, `sink-message`,
-  `buffersize`, le varianti custom) oppure `other`. `<classe>` è il nome grezzo restituito da
-  `g_type_name()` (es. `GstEventCaps`), troncato a 64 caratteri, oppure `?` se il nome non esiste:
+  `segment`, `eos`, `flush-start`, `flush-stop`, `tag`, `latency`, `gap`, `qos`, `seek`, `step`,
+  `protection`, `stream-collection`, `buffersize`, `segment-done`, `select-streams`,
+  `stream-group-done`, `toc`, `instant-rate-change`, `instant-rate-sync-time`) oppure `other`.
+  `<nome-struttura>` è il nome grezzo della struttura dell'evento via `gst_event_get_structure()` +
+  `gst_structure_get_name()` (es. `GstEventCaps`, `GstEventQOS`), oppure `?` se non c'è struttura:
   è così che si leggono gli eventi proprietari LG. `<nome-pad>` viene dal pubblico
-  `gst_object_get_name()`. La classificazione non usa la funzione GType, enum numerici o offset di
-  struct: legge solo il primo campo pubblico di `GstMiniObject`;
+  `gst_object_get_name()`. La classificazione interrogava `gst_event_has_name()` con i nomi stile
+  classe: non usa GType, enum numerici o offset di struct; `eos` e `flush-start` restano `other`;
 - `probe removed after X ms` al disarmo, solo se una probe era installata;
 - `pcm-multi-ch on CAPS = 0|1` e `pcm-multi-ch verified on CAPS` quando la proprietà è pronta;
 - una riga `sink CAPS ...` con nome, format, layout, rate, channels, `es`, `clock-x4`, codec e
@@ -461,6 +466,55 @@ Come leggere il run successivo:
 | `type=other gtype=?` | `g_type_name` non ha restituito un nome per quella GType; il contatore `other` resta valido. |
 | `sink CAPS ... rate=44100` | la forma negoziata resta 44.1 kHz/8ch: il carrier non parte per la validazione 192 kHz/8ch, che **non** va rilassata. |
 | `NOT ARMED: libgobject has no g_type_name` | il firmware non esporta il simbolo obbligatorio: nessuna probe installata, fail-closed invariato. |
+
+Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
+divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed. Toolchain assente in questa
+lane: compilazione C/Rust e harness C non eseguiti.
+
+### Aggiornamento alla revisione `dts-pcm-structure-names` (correzione finale)
+
+Le misure a runtime con le binding Python su GStreamer 1.28.9 e il controllo dei nomi nella libreria
+hanno corretto anche la sezione `dts-pcm-gtype-class`:
+
+```text
+caps         type=caps         structure=GstEventCaps        has_name("caps")=False  has_name("GstEventCaps")=True
+stream-start type=stream-start structure=GstEventStreamStart  has_name("stream-start")=False  has_name("GstEventStreamStart")=True
+segment      type=segment      structure=GstEventSegment
+flush-stop   type=flush-stop   structure=GstEventFlushStop
+flush-start  type=flush-start  structure=None
+eos          type=eos          structure=None
+```
+
+Quindi `gst_event_has_name()` è l'API giusta: confronta il nome della struttura, ma va interrogata
+con la grafia **stile classe**. L'affermazione precedente («le CAPS non hanno struttura») era errata.
+Inoltre `g_type_name(*(GType *)event)` restituisce sempre `GstEvent` (GStreamer 1.x non ha
+sottoclassi per tipo): quella diagnostica era inutile ed è stata rimossa insieme a `g_type_name`,
+al typedef `GType` e a ogni lettura del primo campo dell'oggetto.
+
+Stato attuale:
+
+- `gst_event_has_name()` e `gst_event_get_structure()` sono simboli obbligatori; se mancano la probe
+  non viene armata (fail-closed invariato);
+- ogni tipo noto prova prima il nome struttura stile classe e poi il nome minuscolo per
+  compatibilità. Attenzione a `GstEventQOS` (maiuscolo) e alle tre varianti `GstEventToc*`;
+- nomi struttura verificati nella libreria: `GstEventBufferSize`, `GstEventCaps`, `GstEventFlushStop`,
+  `GstEventGap`, `GstEventInstantRateChange`, `GstEventInstantRateSyncTime`, `GstEventLatency`,
+  `GstEventQOS`, `GstEventSeek`, `GstEventSegment`, `GstEventSegmentDone`, `GstEventSelectStreams`,
+  `GstEventStep`, `GstEventStreamGroupDone`, `GstEventStreamStart`, `GstEventTocCurrent`,
+  `GstEventTocGlobal`, `GstEventTocSelect`;
+- `flush-start` ed `eos` non hanno struttura: restano `other` con `st=?`, senza inventare una
+  classificazione;
+- la riga `EVENT` riporta `st=<nome-struttura>`, così anche un evento proprietario LG non mappato
+  mostra il proprio nome; `pad=` resta invariato.
+
+Come leggere il prossimo run:
+
+| Evidenza nel log eventi | Interpretazione |
+|---|---|
+| `type=caps st=GstEventCaps` | finalmente le CAPS sono riconosciute: i precedenti `other` erano dovuti al nome minuscolo passato a `has_name`, non a un pad sbagliato. |
+| `type=other st=GstEvent<nomeLG>` | evento proprietario LG: il nome della struttura identifica l'emittente. |
+| `type=other st=?` | evento senza struttura (flush-start/eos) o struttura senza nome; non confonderlo con un evento proprietario. |
+| `sink CAPS ... rate=44100` | la forma negoziata resta 44.1 kHz/8ch: il carrier non parte per la validazione 192 kHz/8ch, che **non** va rilassata. |
 
 Nessuna modifica a maschera `0x140`, `PCMHD_CAPS`, validazione 192 kHz/8ch, timeout, gate armed,
 divieto di feed prima di `PCMHD_SINK_READY` o semantica fail-closed. Toolchain assente in questa

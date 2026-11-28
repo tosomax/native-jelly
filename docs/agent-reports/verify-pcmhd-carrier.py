@@ -146,12 +146,13 @@ check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hoo
 for const, value in (('PCMHD_EVENT_PROBE_MASK', '0x140u'),
                      ('PCMHD_PROBE_OK', '0'), ('PCMHD_PROBE_DROP', '1')):
     check(f'hook constant {const} = {value}', re.search(rf'#define {const} {re.escape(value)}\b', hook) is not None)
-check('hook uses public event/probe accessors and the public GType ABI',
+check('hook uses public event/probe accessors, no GType ABI',
       'gst_pad_probe_info_get_event' in hook
-      and 'dlsym(gobj, "g_type_name")' in hook
-      and 'GType t = *(GType *)event;' in hook
-      and 's.event_has_name' not in hook
-      and 'SYM(event_has_name, "gst_event_has_name")' not in hook
+      and 'SYM(event_has_name, "gst_event_has_name")' in hook
+      and 'SYM(event_get_structure, "gst_event_get_structure")' in hook
+      and 'dlsym(gobj, "g_type_name")' not in hook
+      and 'typedef unsigned long GType;' not in hook
+      and '*(GType *)event' not in hook
       and 'dlsym(gst, "gst_event_get_type")' not in hook
       and 'dlsym(gst, "gst_event_type_get_name")' not in hook)
 check('hook has no donor event/probe offsets', 'PCMHD_EVENT_TYPE_OFFSET' not in hook and 'PCMHD_PROBE_INFO_DATA_OFFSET' not in hook)
@@ -211,13 +212,13 @@ check('refusal line reports hook_calls and create_calls',
 
 # CAPS-diagnostic follow-up: every probe event is logged (bounded) and counted, and the handshake
 # timeout is a clamped dev trigger. None of this relaxes the fail-closed handshake.
-check('probe logs event type, raw gtype and pad with a bounded per-session cap',
+check('probe logs event type, structure name and pad with a bounded per-session cap',
       '#define PCMHD_EVENT_LOG_CAP 64' in hook
-      and '#define PCMHD_GTYPE_NAME_MAX 64' in hook
-      and 'EVENT session=%llu pad=%s type=%s gtype=%s t=%llums' in hook
+      and 'EVENT session=%llu pad=%s type=%s st=%s t=%llums' in hook
       and 'EVENT session=%llu suppressed after %u events' in hook
-      and 'log_probe_event_locked(session, pad, label, gtype)' in hook
-      and 'event_label_locked(event, gtype, sizeof(gtype))' in hook
+      and 'log_probe_event_locked(session, pad, label, st)' in hook
+      and 's.event_get_structure(event)' in hook
+      and 's.structure_get_name(structure)' in hook
       and 's.object_get_name(pad)' in hook
       and 'free_name_locked(pad_name)' in hook
       and 'SYM(object_get_name, "gst_object_get_name")' in hook)
@@ -225,37 +226,38 @@ check('pad names are released through optional public g_free, never a guessed al
       'dlsym(glib, "g_free")' in hook
       and 'static void free_name_locked(char *name)' in hook
       and 'static void free_name_locked(char *name);' in hook)
-check('g_type_name is mandatory and disarms the hook when missing',
-      'dlsym(gobj, "g_type_name")' in hook
-      and 'NOT ARMED: libgobject has no g_type_name' in hook)
-expected_event_classes = {
+expected_structure_names = {
     'GstEventCaps': 'caps', 'GstEventStreamStart': 'stream-start',
-    'GstEventFlushStart': 'flush-start', 'GstEventFlushStop': 'flush-stop',
-    'GstEventSegment': 'segment', 'GstEventEos': 'eos', 'GstEventTag': 'tag',
-    'GstEventLatency': 'latency', 'GstEventReconfigure': 'reconfigure', 'GstEventGap': 'gap',
-    'GstEventQos': 'qos', 'GstEventSeek': 'seek', 'GstEventNavigation': 'navigation',
-    'GstEventStep': 'step', 'GstEventToc': 'toc', 'GstEventProtection': 'protection',
-    'GstEventStreamCollection': 'stream-collection', 'GstEventSinkMessage': 'sink-message',
-    'GstEventBufferSize': 'buffersize', 'GstEventCustomDownstream': 'custom-downstream',
-    'GstEventCustomUpstream': 'custom-upstream',
-    'GstEventCustomDownstreamOmp': 'custom-downstream-omp',
-    'GstEventCustomBoth': 'custom-both', 'GstEventCustomBothOmp': 'custom-both-omp',
+    'GstEventSegment': 'segment', 'GstEventFlushStop': 'flush-stop',
+    'GstEventFlushStart': 'flush-start', 'GstEventEos': 'eos', 'GstEventTag': 'tag',
+    'GstEventLatency': 'latency', 'GstEventGap': 'gap', 'GstEventQOS': 'qos',
+    'GstEventSeek': 'seek', 'GstEventStep': 'step', 'GstEventProtection': 'protection',
+    'GstEventStreamCollection': 'stream-collection', 'GstEventBufferSize': 'buffersize',
+    'GstEventSegmentDone': 'segment-done', 'GstEventSelectStreams': 'select-streams',
+    'GstEventStreamGroupDone': 'stream-group-done', 'GstEventTocCurrent': 'toc',
+    'GstEventTocGlobal': 'toc', 'GstEventTocSelect': 'toc',
+    'GstEventInstantRateChange': 'instant-rate-change',
+    'GstEventInstantRateSyncTime': 'instant-rate-sync-time',
 }
-mapped = dict(re.findall(r'!strcmp\(cls, "(GstEvent[^"]+)"\)\) return "([^"]+)";', hook))
-check('concrete event classes map to stable labels; "other" is the fallback',
-      mapped == expected_event_classes and 'return "other";' in hook,
-      f'{len(mapped)} classes')
-check('classification does not use the structure-name API or struct offsets',
+missing = [name for name in expected_structure_names
+           if f's.event_has_name(event, "{name}")' not in hook]
+check('known event structure names are classified by gst_event_has_name; "other" is the fallback',
+      not missing and 'return "other";' in hook and 'UPPERCASE "GstEventQOS"' in hook,
+      f'{len(expected_structure_names)} names, missing: {missing}')
+check('lowercase type names remain a compatibility fallback',
+      all(f's.event_has_name(event, "{low}")' in hook
+          for low in ('caps', 'stream-start', 'segment', 'flush-stop', 'flush-start', 'eos', 'tag', 'qos')))
+check('no GType ABI and no struct offsets are used for classification',
       all(banned not in hook for banned in (
-          's.event_has_name', 'gst_event_get_structure', 'gst_pad_probe_info_type',
-          'G_TYPE_INSTANCE', 'GstEventImpl', '->type', '->data'))
-      and 'gst_event_has_name() reads' in hook and 'no structure' in hook)
-check('harness exercises all event classes, gtype= lines and the truncation',
-      'test_gtype_classification_and_log' in harness
-      and 'EVENT session=1 pad=sink type=caps gtype=GstEventCaps' in harness
-      and 'ExceedingSixtyFo t=' in harness
-      and 'NOT ARMED: libgobject has no g_type_name' in harness
-      and 'struct GstEvent {\n  GType type;' in harness)
+          'g_type_name', 'typedef unsigned long GType', '*(GType *)event',
+          'gst_pad_probe_info_type', 'G_TYPE_INSTANCE', 'GstEventImpl', '->type', '->data'))
+      and 'class-style spelling' in hook and 'NO structure' in hook)
+check('harness exercises structure names, st= lines, vendor names and no-structure events',
+      'test_structure_name_classification_and_log' in harness
+      and 'EVENT session=1 pad=sink type=caps st=GstEventCaps' in harness
+      and 'GstEventLgPrivateVendorSpecificEvent' in harness
+      and '"pad=sink type=other st=? t="' in harness
+      and 'struct GstEvent {\n  GstStructure *structure;' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook
