@@ -810,12 +810,12 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   GstStructure complete;
   base_caps(&complete, 1);
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
-  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 0); /* ready waits for a segment */
+  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 0); /* full ready gate is not satisfied */
   /* libpf/queue strips channel-mask on this firmware: mask=0 is still a complete carrier because
-   * channels=8 is authoritative. */
+   * channels=8 is authoritative. It still does not satisfy the stream-start/segment/probe gate. */
   complete.channel_mask = 0;
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier with mask=0");
-  assert(ready_calls == 2 && refused_calls == 0);
+  assert(ready_calls == 0 && refused_calls == 0);
   nj_pcmhd_disarm();
 }
 
@@ -1297,8 +1297,7 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   /* The deferred thread bypasses on_resample_event: it must synthesize the segment itself. */
   struct deferred_caps *d = calloc(1, sizeof(*d));
   assert(d);
-  d->pad = &element.pad;
-  d->pad->named.refs = 1; /* deferred_caps_thread releases this reference */
+  d->pad = fake_object_ref(&element.pad); /* deferred_caps_thread releases this extra reference */
   d->rate = 48000;
   d->mask = 0xc3f;
   d->session = session;
@@ -1310,7 +1309,7 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   assert(strstr(hook_log_blob, "deferred carrier caps sent rate=48000 ok=1"));
   assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
   assert(ready_calls == 1 && refused_calls == 0);
-  assert(element.pad.named.refs == 0);
+  assert(element.pad.named.refs == 1); /* only the hook's probe reference remains */
   nj_pcmhd_disarm();
 }
 
