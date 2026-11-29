@@ -382,6 +382,8 @@ check('ready requires five facts including stream-start after probe neutralizati
 check('libpf renderer probe is replaced by a valid no-op probe, never a zero id',
       'unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,' in hook
       and 'static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)' in hook
+      and 'static add_probe_fn resolve_hook_add_probe_locked(void)' in hook
+      and 's.add_probe = resolve_hook_add_probe_locked();' in hook
       and 'static add_probe_fn resolve_real_add_probe_locked(void)' in hook
       and '(void *)fn == (void *)&gst_pad_add_probe' in hook
       and 'static pthread_mutex_t sym_lock' in hook

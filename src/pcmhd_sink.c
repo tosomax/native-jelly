@@ -539,8 +539,23 @@ static char *new_factory_name_locked(GstElementFactory *factory) {
   return s.object_get_name ? s.object_get_name(factory) : 0;
 }
 
-/* sym_lock must be held. RTLD_NEXT skips our dev-only export; a fallback dlsym on the library
- * could still return our own symbol if the executable is first in scope, so reject that too. */
+/* sym_lock must be held. Resolve the function used to install OUR probes from the library handle
+ * first. This is the same real function on-device, while the host harness can distinguish it from
+ * the RTLD_NEXT path used by the exported interposer. Never accept our own wrapper. */
+static add_probe_fn resolve_hook_add_probe_locked(void) {
+  void *gst = lib("libgstreamer-1.0.so.0");
+  add_probe_fn fn = 0;
+  if (gst)
+    *(void **)(&fn) = dlsym(gst, "gst_pad_add_probe");
+  if (!fn || (void *)fn == (void *)&gst_pad_add_probe)
+    *(void **)(&fn) = dlsym(RTLD_NEXT, "gst_pad_add_probe");
+  if ((void *)fn == (void *)&gst_pad_add_probe)
+    fn = 0;
+  return fn;
+}
+
+/* sym_lock must be held. The interposer's forwarding path starts at RTLD_NEXT, which skips our
+ * dev-only export; a fallback dlsym on the library must still reject our own symbol. */
 static add_probe_fn resolve_real_add_probe_locked(void) {
   void *gst = lib("libgstreamer-1.0.so.0");
   add_probe_fn fn = 0;
@@ -578,7 +593,7 @@ static int resolve_probe_locked(void) {
   SYM(object_get_name, "gst_object_get_name");
   /* Our own probes must use the REAL add_probe, never the interposer. */
   pthread_mutex_lock(&sym_lock);
-  s.add_probe = resolve_real_add_probe_locked();
+  s.add_probe = resolve_hook_add_probe_locked();
   pthread_mutex_unlock(&sym_lock);
   if (!s.add_probe) {
     sink_log("NOT ARMED: libgstreamer has no gst_pad_add_probe");

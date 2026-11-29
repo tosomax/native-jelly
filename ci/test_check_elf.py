@@ -725,6 +725,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text()
         self.assertIn("unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,", hook)
         self.assertIn("static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)", hook)
+        self.assertIn("static add_probe_fn resolve_hook_add_probe_locked(void)", hook)
+        self.assertIn("s.add_probe = resolve_hook_add_probe_locked();", hook)
         self.assertIn("static add_probe_fn resolve_real_add_probe_locked(void)", hook)
         self.assertIn("static pthread_mutex_t sym_lock", hook)
         self.assertIn('(void *)fn == (void *)&gst_pad_add_probe', hook)
