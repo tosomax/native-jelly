@@ -402,9 +402,13 @@ check('probeclean trigger gates every private GstPad/GHook offset read',
       and '"/tmp/nativejelly-pcmhd-probeclean"' in hook
       and 'static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;' in hook
       and 'static int neutralize_renderer_probes(GstPad *pad, uint64_t session)' in hook
-      and 'renderer_probe_neutralize(pad, session)' in hook
-      and 'atomic_compare_exchange_strong_explicit(&probeclean_attempted_session' in hook
+      and 'int outcome = renderer_probe_neutralize(pad, session);' in hook
+      and 'if (outcome < 0)' in hook
+      and 'static pthread_mutex_t probeclean_trigger_lock' in hook
+      and 'atomic_store_explicit(&probeclean_trigger_checked_session, session' in hook
       and 'test_probeclean_trigger_absent_never_neutralizes' in harness
+      and 'test_probeclean_retries_until_foreign_probe_appears' in harness
+      and 'test_probeclean_layout_failure_fails_closed' in harness
       and 'fake_probeclean_trigger' in harness)
 check('probeclean uses the TV 1.24.0.0 DWARF layout with runtime validation',
       re.search(r'#define PCMHD_PAD_OFF_PROBES 104u\b', hook) is not None
@@ -419,12 +423,19 @@ check('probeclean uses the TV 1.24.0.0 DWARF layout with runtime validation',
       and 'probe list cycle' in hook
       and '(flags & PCMHD_HOOK_FLAG_ACTIVE)' in hook
       and 'dladdr((void *)func, &info)' in hook)
-check('renderer probes are removed only after the list walk closes',
+check('a missing foreign probe is a retry, not a refusal; invalid layout still fails closed',
       hook.index('s.remove_probe(pad, candidates[i].id);')
       > hook.index('while (hook) {')
       and 'removed renderer event probe id=%lu module=%s' in hook
       and 'probeclean layout invalid: %s' in hook
-      and 'no external downstream renderer probe on pad=%p' in hook)
+      and 'no external downstream renderer probe yet; retry on next event' in hook
+      and 'atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed)' in hook
+      and 'refuse_carrier(session, "no external downstream renderer probe' not in hook
+      and 'atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)' in hook)
+check('an early stream-start counts when no foreign probe existed at that event',
+      '|| atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)' in hook
+      and 'neutralize_calls == 2' in harness
+      and 'sink_stream_start_seen, memory_order_relaxed) == 1' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

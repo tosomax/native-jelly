@@ -793,21 +793,36 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertGreater(remove, walk)
         self.assertIn("The list is CLOSED: only now may a public removal mutate it.", hook)
         self.assertIn("removed renderer event probe id=%lu module=%s", hook)
-        # Distinct fail-closed lines; both refuse without feeding.
-        self.assertIn("probeclean layout invalid: %s", hook)
-        self.assertIn("no external downstream renderer probe on pad=%p", hook)
-        self.assertIn('"renderer probe layout invalid; no private offsets trusted"', hook)
-        self.assertIn('"no external downstream renderer probe to neutralize"', hook)
-        # One attempt per session, before any stream-start/segment/CAPS handling.
-        self.assertIn("atomic_compare_exchange_strong_explicit(&probeclean_attempted_session",
+        # "No candidates" is a WAIT, not a refusal; an invalid layout still refuses immediately.
+        self.assertIn("no external downstream renderer probe yet; retry on next event", hook)
+        self.assertIn("atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed)",
                       hook)
+        self.assertNotIn('refuse_carrier(session, "no external downstream renderer probe',
+                         hook)
+        self.assertIn("probeclean layout invalid: %s", hook)
+        self.assertIn('"renderer probe layout invalid; no private offsets trusted"', hook)
+        self.assertIn("return -1;", hook)
+        # The TRIGGER FILE is checked once per session; the NEUTRALIZER is retried each event.
+        self.assertIn("static pthread_mutex_t probeclean_trigger_lock", hook)
+        self.assertIn("atomic_store_explicit(&probeclean_trigger_checked_session, session", hook)
         on_event = hook[hook.index("static int on_event(GstPad *pad, void *info, void *user) {"):
                         hook.index("/* pcmhd_lock must be held. get_static_pad")]
-        self.assertIn("renderer_probe_neutralize(pad, session)", on_event)
-        self.assertLess(on_event.index("renderer_probe_neutralize(pad, session)"),
-                        on_event.index('!strcmp(label, "stream-start")'))
-        self.assertLess(on_event.index("renderer_probe_neutralize(pad, session)"),
-                        on_event.index("state = is_our_pcm(caps);"))
+        self.assertIn("pthread_mutex_lock(&probeclean_trigger_lock);", on_event)
+        self.assertIn("pthread_mutex_unlock(&probeclean_trigger_lock);", on_event)
+        self.assertIn("int outcome = renderer_probe_neutralize(pad, session);", on_event)
+        self.assertIn("if (outcome < 0)", on_event)
+        self.assertIn("!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)",
+                      on_event)
+        neutralize_at = on_event.index("renderer_probe_neutralize(pad, session)")
+        self.assertLess(neutralize_at, on_event.index('!strcmp(label, "stream-start")'))
+        self.assertLess(neutralize_at, on_event.index("state = is_our_pcm(caps);"))
+        # An early, genuine stream-start counts even when no foreign probe existed yet.
+        stream_branch = on_event[on_event.index('if (label && !strcmp(label, "stream-start"))'):
+                                 on_event.index("/* A segment at the renderer")]
+        self.assertIn("atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)",
+                      stream_branch)
+        self.assertIn("atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)",
+                      stream_branch)
         # The harness emulates the trigger without filesystem I/O or a fake private layout.
         self.assertIn("static int probeclean_check_calls;", harness)
         self.assertIn("static int probeclean_present = 1;", harness)
@@ -817,8 +832,12 @@ class PcmhdSourceContractTests(unittest.TestCase):
                        harness.index("void nj_pcmhd_hooks_log(")]
         self.assertNotIn("fopen", fake)
         self.assertIn("test_probeclean_trigger_absent_never_neutralizes", harness)
-        self.assertIn("test_probeclean_failure_fails_closed", harness)
+        self.assertIn("test_probeclean_retries_until_foreign_probe_appears", harness)
+        self.assertIn("test_probeclean_layout_failure_fails_closed", harness)
         self.assertIn("neutralize_calls == 0", harness)
+        self.assertIn("neutralize_first_result = 0;", harness)
+        self.assertIn("neutralize_calls == 2", harness)
+        self.assertIn("renderer_probe_absent_seen, memory_order_relaxed) == 1", harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()

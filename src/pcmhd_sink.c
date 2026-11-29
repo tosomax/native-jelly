@@ -72,7 +72,8 @@ extern void nj_pcmhd_hooks_log(const char *message);
 #define PCMHD_PROBE_OK 0
 #define PCMHD_PROBE_DROP 1
 
-/* App-scoped, one-shot renderer cleanup. WITHOUT either trigger file NO private offset is read:
+/* App-scoped renderer cleanup: the TRIGGER is checked once, the probe LIST is retried until a
+ * foreign probe is removed. WITHOUT either trigger file NO private offset is read:
  * a TV run showed the add_probe wrapper called only once during dvbin (pad=NULL, type=0x72), so the
  * interposer cannot be the path that installs the probe dropping stream-start/segment/CAPS on
  * lgaudiorender0:sink. The probe list must therefore be enumerated on the pad itself. */
@@ -240,8 +241,20 @@ static _Atomic unsigned synthetic_segment_sent;
 static _Atomic unsigned synthetic_segment_ok;
 /* libpf's own renderer probe must be neutralized; ready requires all five facts below. */
 static _Atomic unsigned renderer_probe_suppressed;
-/* One probeclean attempt per arming generation, independent of the event counters. */
-static _Atomic uint64_t probeclean_attempted_session;
+/* The TRIGGER FILE is checked/cached once per session; the renderer probe LIST is retried on every
+ * sink event until renderer_probe_suppressed is set. The TV showed num_probes=1 (only our on_event)
+ * at the first stream-start, with the foreign probe appearing later. */
+static _Atomic uint64_t probeclean_trigger_checked_session;
+/* 0 = not checked yet, 1 = trigger present, 2 = trigger absent. */
+static _Atomic int probeclean_trigger_state;
+static _Atomic unsigned probeclean_absent_refused;
+/* No foreign probe at a given event: that stream-start really reached the renderer, so it must not
+ * be lost just because a probe appears later. Ready itself still waits for suppression. */
+static _Atomic unsigned renderer_probe_absent_seen;
+static _Atomic unsigned told_no_candidates;
+/* Serializes the ONE file check per session so a concurrent event cannot skip its own handling
+ * while the winner is still in fopen(): every event sees the cached result before continuing. */
+static pthread_mutex_t probeclean_trigger_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned sink_stream_start_seen;
 static _Atomic unsigned sink_segment_seen;
 static _Atomic unsigned told_ready;
@@ -487,7 +500,11 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&synthetic_segment_sent, 0, memory_order_relaxed);
   atomic_store_explicit(&synthetic_segment_ok, 0, memory_order_relaxed);
   atomic_store_explicit(&renderer_probe_suppressed, 0, memory_order_relaxed);
-  atomic_store_explicit(&probeclean_attempted_session, 0, memory_order_relaxed);
+  atomic_store_explicit(&probeclean_trigger_checked_session, 0, memory_order_relaxed);
+  atomic_store_explicit(&probeclean_trigger_state, 0, memory_order_relaxed);
+  atomic_store_explicit(&probeclean_absent_refused, 0, memory_order_relaxed);
+  atomic_store_explicit(&renderer_probe_absent_seen, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_no_candidates, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_stream_start_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_segment_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&told_ready, 0, memory_order_relaxed);
@@ -551,8 +568,9 @@ struct probeclean_candidate {
 };
 
 /* Enumerate the sink pad's GHookList and remove ONLY foreign, active, EVENT_DOWNSTREAM probes.
- * Returns 1 when at least one was removed (ready may fire); 0 after logging a distinct fail-closed
- * reason and refusing the carrier. No private offset is read when the trigger is absent. */
+ * Returns 1 when at least one was removed (ready may fire), 0 when there is no foreign probe YET
+ * (a waiting state: log once, DO NOT refuse, retry on the next sink event), or -1 for an invalid
+ * layout (already logged and refused fail-closed). No private offset is read without the trigger. */
 static int neutralize_renderer_probes(GstPad *pad, uint64_t session) {
   struct probeclean_candidate candidates[PCMHD_MAX_PROBES];
   const void *visited[PCMHD_MAX_PROBES];
@@ -630,9 +648,12 @@ static int neutralize_renderer_probes(GstPad *pad, uint64_t session) {
 
   /* The list is CLOSED: only now may a public removal mutate it. */
   if (!candidate_count) {
-    sink_log("session=%llu no external downstream renderer probe on pad=%p (num_probes=%u)",
-             (unsigned long long)session, (void *)pad, num_probes);
-    refuse_carrier(session, "no external downstream renderer probe to neutralize");
+    /* Not an error: on the TV the foreign probe appeared only AFTER the first stream-start.
+     * Record that this event really reached the renderer, log once, and let the next event retry. */
+    atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&told_no_candidates, 1, memory_order_relaxed) == 0)
+      sink_log("session=%llu no external downstream renderer probe yet; retry on next event (num_probes=%u)",
+               (unsigned long long)session, num_probes);
     return 0;
   }
   for (unsigned i = 0; i < candidate_count; i++) {
@@ -649,7 +670,7 @@ invalid:
   sink_log("session=%llu probeclean layout invalid: %s",
            (unsigned long long)session, bad ? bad : "unknown");
   refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
-  return 0;
+  return -1;
 }
 
 /* Harness seam: it supplies a fake that succeeds without reading a fake GstPad layout. */
@@ -1154,35 +1175,46 @@ static int on_event(GstPad *pad, void *info, void *user) {
   if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event)
     return PCMHD_PROBE_OK;
 
-  /* Exactly ONE neutralization attempt per session, on the first event that reaches this probe.
-   * Without the app-scoped trigger file no private offset is read at all; the interposer alone is
-   * not sufficient evidence (TV: its only call was a dvbin pad=NULL/type=0x72). A failed attempt
-   * preserves the event (OK) but leaves Rust refused, so no carrier byte is ever fed. */
-  uint64_t attempted = atomic_load_explicit(&probeclean_attempted_session, memory_order_relaxed);
-  if (attempted != session) {
-    uint64_t expected = attempted;
-    if (!atomic_compare_exchange_strong_explicit(&probeclean_attempted_session, &expected, session,
-                                                 memory_order_relaxed, memory_order_relaxed))
-      return PCMHD_PROBE_OK;
-    if (!probeclean_trigger_check()) {
+  /* The TRIGGER FILE is checked/cached exactly once per session (its own atomic). Without it no
+   * private offset is read. The probe LIST is different: on the TV the first stream-start saw
+   * num_probes=1 (only our on_event), and the foreign probe appeared later. So retry the
+   * neutralization on EVERY sink event until renderer_probe_suppressed is set. */
+  int trigger_state;
+  pthread_mutex_lock(&probeclean_trigger_lock);
+  uint64_t checked = atomic_load_explicit(&probeclean_trigger_checked_session, memory_order_relaxed);
+  if (checked != session) {
+    trigger_state = probeclean_trigger_check() ? 1 : 2;
+    atomic_store_explicit(&probeclean_trigger_state, trigger_state, memory_order_relaxed);
+    atomic_store_explicit(&probeclean_trigger_checked_session, session, memory_order_relaxed);
+  } else {
+    trigger_state = atomic_load_explicit(&probeclean_trigger_state, memory_order_relaxed);
+  }
+  pthread_mutex_unlock(&probeclean_trigger_lock);
+  if (trigger_state == 0)
+    return PCMHD_PROBE_OK; /* defensive: generation reset raced the check; event is preserved */
+  if (trigger_state == 2) {
+    /* Same session, trigger already found absent and refused once: preserve the event, no feed. */
+    if (atomic_fetch_add_explicit(&probeclean_absent_refused, 1, memory_order_relaxed) == 0) {
       sink_log("session=%llu probeclean trigger absent; no private offsets read",
                (unsigned long long)session);
       refuse_carrier(session, "renderer probe not neutralized: probeclean trigger absent");
-      return PCMHD_PROBE_OK;
     }
-    if (!renderer_probe_neutralize(pad, session)) {
-      /* The neutralizer already logged the specific fail-closed reason and refused the carrier. */
-      return PCMHD_PROBE_OK;
-    }
-  } else if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)) {
-    /* An earlier event consumed the one attempt and failed; Rust stayed refused. */
     return PCMHD_PROBE_OK;
   }
+  if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)) {
+    int outcome = renderer_probe_neutralize(pad, session);
+    if (outcome < 0)
+      return PCMHD_PROBE_OK; /* invalid layout: already refused fail-closed */
+    /* outcome == 0 means NO foreign probe YET, not an error: the event is still handled below and
+     * ready stays blocked until a later retry sets renderer_probe_suppressed. */
+  }
 
-  /* stream-start counts only once the libpf probe has been neutralized; before that libpf itself
-   * drops it, so it is not evidence the renderer saw it. */
+  /* A stream-start counts when the renderer probe was removed OR when the traversal proved no
+   * foreign probe existed at that instant: in the TV run that early stream-start really reached
+   * the renderer, and must not be lost just because a probe appears afterwards. */
   if (label && !strcmp(label, "stream-start")) {
-    if (atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed))
+    if (atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)
+        || atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed))
       atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed);
     maybe_signal_ready(session);
     return PCMHD_PROBE_OK;

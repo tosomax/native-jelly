@@ -136,27 +136,32 @@ static void base_caps(GstStructure *st, int es);
 static char hook_log_blob[8192];
 static int hook_log_calls;
 
-/* probeclean seams: the harness emulates the trigger and a successful neutralization WITHOUT
- * touching the filesystem or inventing a fake GstPad/GHook private layout. */
+/* probeclean seams: the harness emulates the trigger and the neutralizer WITHOUT touching the
+ * filesystem or inventing a fake GstPad/GHook private layout. The trigger check is cached once per
+ * session; the neutralizer is retried on every sink event until it reports success. */
 static int probeclean_check_calls;
 static int probeclean_present = 1;
 static int neutralize_calls;
+/* 1 = a foreign probe was removed, 0 = none yet (waiting, no refusal), -1 = invalid layout. */
 static int neutralize_result = 1;
+static int neutralize_first_result = -2; /* -2 = no per-test override */
 static int fake_probeclean_trigger(void) {
   probeclean_check_calls++;
   return probeclean_present;
 }
 static int fake_neutralize_renderer_probes(GstPad *pad, uint64_t session) {
   (void)pad;
-  (void)session;
+  int result = neutralize_result;
+  if (neutralize_calls == 0 && neutralize_first_result != -2)
+    result = neutralize_first_result;
   neutralize_calls++;
-  if (neutralize_result) {
+  if (result > 0)
     atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
-  } else {
-    /* The real neutralizer refuses before returning 0; mirror that Rust-visible transition. */
-    nj_pcmhd_sink_refused(session);
-  }
-  return neutralize_result;
+  else if (result == 0)
+    atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed);
+  else
+    refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
+  return result;
 }
 
 void nj_pcmhd_hooks_log(const char *message) {
@@ -585,6 +590,7 @@ static void reset(void) {
   probeclean_present = 1;
   neutralize_calls = 0;
   neutralize_result = 1;
+  neutralize_first_result = -2;
   probeclean_trigger_check = fake_probeclean_trigger;
   renderer_probe_neutralize = fake_neutralize_renderer_probes;
   last_caps_string[0] = 0;
@@ -1278,7 +1284,7 @@ static void test_synthetic_segment_gates_ready(void) {
   install_sink_and_resample_for_test();
   /* Five ready facts: probe neutralized by probeclean, stream-start and segment seen at the sink,
    * carrier CAPS seen at the sink, synthetic segment delivered. Order is segment -> CAPS. The first
-   * sink event performs the one-shot neutralization through the no-I/O harness seam. */
+   * sink event performs the trigger-checked neutralization through the no-I/O harness seam. */
   assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
   assert(neutralize_calls == 1 && probeclean_check_calls == 1);
   assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
@@ -1385,16 +1391,55 @@ static void test_probeclean_trigger_absent_never_neutralizes(void) {
   nj_pcmhd_disarm();
 }
 
-/* A failed neutralization must preserve the event but leave Rust refused, with no feed. */
-static void test_probeclean_failure_fails_closed(void) {
+/* TV 13b3d861: the first stream-start saw num_probes=1 (only our on_event); the foreign probe
+ * appeared later. A "no candidates" result is a WAIT, not a refusal, and the early stream-start
+ * must still count because it really reached the renderer. The next sink event retries. */
+static void test_probeclean_retries_until_foreign_probe_appears(void) {
+  GstStructure st;
+  reset();
+  property_ready_on_caps = 1;
+  install_sink_and_resample_for_test();
+  neutralize_first_result = 0; /* first event: no foreign probe yet */
+  neutralize_result = 1;       /* next event: it appeared and was removed */
+
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(probeclean_check_calls == 1 && neutralize_calls == 1);
+  assert(atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
+  assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
+  assert(refused_calls == 0 && armed == 1 && ready_calls == 0);
+  assert(strstr(hook_log_blob, "no external downstream renderer probe yet; retry on next event"));
+  assert(!strstr(hook_log_blob, "REFUSED"));
+  assert(count_needles(hook_log_blob, "no external downstream renderer probe yet;") == 1);
+
+  /* The external probe is now present: the NEXT sink event retries and succeeds. */
+  assert(invoke_event("GstEventSegment", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(neutralize_calls == 2 && probeclean_check_calls == 1);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&sink_segment_seen, memory_order_relaxed) == 1);
+  assert(refused_calls == 0 && ready_calls == 0); /* segment/caps/synthetic segment still missing */
+
+  /* Remaining ready facts; already suppressed, so no third neutralization. */
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(neutralize_calls == 2 && refused_calls == 0 && ready_calls == 1);
+  assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
+  nj_pcmhd_disarm();
+}
+
+/* An invalid private layout is the only immediate fail-closed path; the event is still preserved. */
+static void test_probeclean_layout_failure_fails_closed(void) {
   reset();
   install_for_test();
-  neutralize_result = 0;
+  neutralize_result = -1;
   assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
   assert(probeclean_check_calls == 1 && neutralize_calls == 1);
   assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
+  assert(atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed) == 0);
   assert(refused_calls == 1 && ready_calls == 0 && armed == 0);
-  assert(!strstr(hook_log_blob, "probe removed after"));
+  assert(strstr(hook_log_blob, "REFUSED session=1: renderer probe layout invalid"));
   nj_pcmhd_disarm();
 }
 
@@ -1416,7 +1461,8 @@ int main(void) {
   test_ready_requires_stream_start();
   test_deferred_caps_path_synthesizes_segment();
   test_probeclean_trigger_absent_never_neutralizes();
-  test_probeclean_failure_fails_closed();
+  test_probeclean_retries_until_foreign_probe_appears();
+  test_probeclean_layout_failure_fails_closed();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

@@ -817,7 +817,7 @@ L'harness distingue ora la probe propria da quella esterna di libpf (ID/callback
 verifica la no-op con ID valido, il percorso deferred, l'ordine stream-start→segment→CAPS e che il
 ready non arrivi senza stream-start.
 
-### Aggiornamento `pcmhd-probe-ident`: neutralizzazione one-shot con trigger app-scoped
+### Aggiornamento `pcmhd-probe-ident`: trigger check one-shot, neutralizzazione ritentata fino al successo
 
 **Evidenza TV che ha richiesto questo cambio**: il wrapper `gst_pad_add_probe` è stato chiamato una
 sola volta durante `dvbin`, con `pad=NULL` e `type=0x72`. La probe che droppa `stream-start`,
@@ -828,12 +828,21 @@ riuscita.
 
 Il trigger è un file opzionale, app-scoped, `/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean`
 con fallback `/tmp/nativejelly-pcmhd-probeclean`. **Senza il trigger nessun offset privato viene
-letto**: il controllo avviene una sola volta per sessione (`probeclean_attempted_session`, CAS
-dedicato) alla prima event probe che raggiunge il sink, subito dopo i controlli di sessione/armed/event
-e **prima** di gestire `stream-start`, `segment` o CAPS. Se il trigger manca, la C fa fail-closed
+letto**: il FILE viene controllato e cachato una sola volta per sessione (`probeclean_trigger_checked_session`,
+con mutex dedicato e risultato in `probeclean_trigger_state`) alla prima event probe che raggiunge
+il sink, subito dopo i controlli di sessione/armed/event e **prima** di gestire `stream-start`,
+`segment` o CAPS. Il mutex evita che un evento concorrente salti la propria gestione mentre il
+primo è ancora dentro `fopen()`. Se il trigger manca, la C fa fail-closed una sola volta
 (`REFUSED ... renderer probe not neutralized: probeclean trigger absent`) e ripristina l'evento
-returning `OK`; se la neutralizzazione fallisce, fa lo stesso senza ripetere la pulizia sugli eventi
-successivi.
+con `OK`.
+
+La lista delle probe, al contrario, **non** è one-shot: il test TV `13b3d861` ha mostrato che al
+primo `stream-start` c'era solo la nostra `on_event` (`num_probes=1`, id=1, mask=0x3140) e che la
+probe esterna è apparsa **dopo**. Quindi, con trigger presente, `renderer_probe_neutralize()` viene
+chiamato a **ogni** evento del sink finché `renderer_probe_suppressed` non diventa 1. Un esito
+"nessun candidato" è un'**attesa**, non un errore: non scatta `refuse_carrier`, viene loggato una
+sola volta (`no external downstream renderer probe yet; retry on next event`) e l'evento continua a
+essere gestito normalmente. Solo un layout invalido è fail-closed immediato.
 
 Gli offset sono presi dal **DWARF reale di libgstreamer 1.24.0.0 della TV** (32-bit ARM), non da
 header upstream:
@@ -865,8 +874,12 @@ solo dopo si chiama la pubblica `gst_pad_remove_probe()` per ciascun ID, loggand
 `removed renderer event probe id=%lu module=%s`: la lista non viene mai mutata mentre viene letta.
 
 Se almeno una probe è stata rimossa, `renderer_probe_suppressed=1` e il ready può scattare (con gli
-altri quattro fatti). Se non c'è nessuna probe esterna downstream o il layout è invalido, i due casi
-sono loggati con righe distinte (`no external downstream renderer probe ...` vs
-`probeclean layout invalid: ...`), scatta il fail-closed e il feed resta bloccato. L'harness host
-non crea il trigger: sostituisce le due funzioni con fake che non fanno I/O e non inventano layout
-finti, e verifica che senza trigger la neutralizzazione non venga mai chiamata.
+altri quattro fatti). Se non c'è ancora nessuna probe esterna downstream, il flag
+`renderer_probe_absent_seen=1` registra che quell'evento ha raggiunto davvero il renderer: uno
+`stream-start` precoce valido viene così conteggiato (`sink_stream_start_seen`) anche se la probe
+compare dopo. Il ready resta comunque bloccato finché una ritentativa non imposta
+`renderer_probe_suppressed`. Il layout invalido resta un caso a parte, loggato come
+`probeclean layout invalid: ...` con fail-closed immediato. L'harness host non crea il trigger:
+sostituisce le due funzioni con fake che non fanno I/O e non inventano layout finti, e verifica che
+senza trigger la neutralizzazione non venga mai chiamata, che un "nessun candidato" venga ritentato
+e che un layout invalido rifiuti.
