@@ -331,12 +331,14 @@ pub(crate) fn set_pcmhd(on: bool) {
     PCMHD_SINK_REFUSED.store(false, Ordering::Release);
     nj_pcmhd_armed_store(i32::from(on));
     if on {
-        crate::player::log("es_carrier: PCM carrier armed (PCM S16LE 192 kHz 8 ch, waiting for accepted sink CAPS)");
+        crate::player::log("es_carrier: PCM carrier armed (PCM S16LE 48 kHz 8 ch, one primer chunk queued before waiting for accepted sink CAPS)");
     }
 }
 
-/// Wait for the C probe to accept carrier CAPS before the demuxer writes its first chunk. A
-/// missing interposition, a rejected CAPS event, or a sink that never negotiates all fail closed.
+/// Wait for the C probe to accept carrier CAPS AFTER the demuxer has queued exactly one primer
+/// chunk: the upstream audio branch emits CAPS only after its first buffer, so waiting before
+/// feeding anything deadlocks. A missing interposition, a rejected CAPS event, or a sink that
+/// never negotiates all still fail closed (with one 32 ms primer already in the queue).
 pub(crate) fn pcmhd_wait_ready() -> bool {
     let secs = pcmhd_timeout_secs();
     crate::player::log(&format!("waiting for sink CAPS timeout={secs}s"));

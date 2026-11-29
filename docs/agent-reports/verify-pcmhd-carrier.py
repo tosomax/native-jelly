@@ -131,7 +131,22 @@ check('the widened declaration is 8-channel 48 kHz (libpf ceiling; clock-x4 => 1
 
 check('demuxer has its own PCMHD packer', 'crate::player::es_carrier::Pcmhd::default()' in feed)
 check('demuxer validates container and core timing', 'rate != 48_000' in feed and 'dts_core_timing(&core)' in feed)
-check('demuxer waits for accepted CAPS before feed', 'pcmhd_wait_ready()' in feed)
+check('demuxer queues one primer chunk before waiting for accepted CAPS',
+      'let mut pcmhd_primer_pending = pcmhd;' in feed
+      and 'pcmhd_wait_ready()' in feed
+      and 'primer queued (98304 B)' in feed
+      and 'one primer chunk (98304 B) was already queued' in feed
+      and 'no carrier bytes fed' not in feed)
+opening = feed[feed.index('let pcmhd_requested'):feed.index('let mut pcmhd_packer')]
+push_at = feed.index('aq_push_gated(', feed.index('pcmhd_au.iter()'))
+wait_at = feed.index('pcmhd_wait_ready()', push_at)
+check('the wait is after a successful primer push, not in the opening validation block',
+      'pcmhd_wait_ready()' not in opening
+      and '!dts_iec || rate != 48_000' in opening
+      and push_at < wait_at
+      and 'if pushed != 0' in feed[push_at:wait_at]
+      and 'if pcmhd && pcmhd_primer_pending' in feed[push_at:wait_at + 400]
+      and 'pcmhd_primer_pending = false;' in feed[push_at:wait_at + 400])
 check('demuxer feeds the chunk, not a silent E-AC3', 'pcmhd_au = Some(au);' in feed)
 check('demuxer flushes partial EOF audio', 'pcmhd_packer.finish()' in feed)
 check('demuxer resets the packer on seek', 'pcmhd_packer.reset();' in feed)

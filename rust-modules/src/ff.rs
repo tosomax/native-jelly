@@ -9562,26 +9562,16 @@ pub(crate) fn demux(
                         free_avio(avio);
                         break;
                     }
-                    if !crate::player::es_carrier::pcmhd_wait_ready() {
-                        let (hook_calls, create_calls) =
-                            crate::player::es_carrier::pcmhd_factory_call_counts();
-                        let (events, caps, start, flush) =
-                            crate::player::es_carrier::pcmhd_event_counts();
-                        crate::player::log(&format!(
-                            "ff: PCM carrier refused — sink did not accept carrier CAPS; hook_calls={hook_calls} create_calls={create_calls}; events={events} caps={caps} start={start} flush={flush}; no carrier bytes fed"
-                        ));
-                        crate::player::es_carrier::set_pcmhd(false);
-                        SHARED.native_audio_header_refused.store(true, Ordering::Release);
-                        SHARED.demux_failed.store(true, Ordering::Release);
-                        avformat_close_input(&mut fmt);
-                        free_avio(avio);
-                        break;
-                    }
+                    // No wait here: the upstream audio branch emits CAPS only after its first
+                    // buffer, so waiting before feeding anything is a circular deadlock. The
+                    // handshake is checked after ONE primer chunk has been queued (see below).
                     true
                 } else {
                     false
                 };
                 let mut pcmhd_packer = crate::player::es_carrier::Pcmhd::default();
+                // Exactly one carrier AU is allowed to reach the queue before the CAPS handshake.
+                let mut pcmhd_primer_pending = pcmhd;
                 let mut pcmhd_chunks = 0u32;
                 if es_carrier {
                     crate::player::log("ff: DTS-HD frames as IEC 61937 type IV bursts, 3 per silent E-AC-3 carrier frame");
@@ -10290,6 +10280,31 @@ pub(crate) fn demux(
                             if pushed != 0 {
                                 stop = true;
                                 break;
+                            }
+                            // Break the CAPS/first-buffer deadlock: after the FIRST carrier AU has
+                            // actually been queued, wait for the sink handshake before allowing any
+                            // more audio. The check is deliberately after a successful push, not
+                            // merely after the chunk was built, and runs at most once per session.
+                            if pcmhd && pcmhd_primer_pending {
+                                pcmhd_primer_pending = false;
+                                crate::player::log("ff: PCM carrier primer queued (98304 B); waiting for sink CAPS before more audio");
+                                if !crate::player::es_carrier::pcmhd_wait_ready() {
+                                    let (hook_calls, create_calls) =
+                                        crate::player::es_carrier::pcmhd_factory_call_counts();
+                                    let (events, caps, start, flush) =
+                                        crate::player::es_carrier::pcmhd_event_counts();
+                                    crate::player::log(&format!(
+                                        "ff: PCM carrier refused — sink did not accept carrier CAPS after one primer chunk (98304 B) was already queued; hook_calls={hook_calls} create_calls={create_calls}; events={events} caps={caps} start={start} flush={flush}"
+                                    ));
+                                    crate::player::es_carrier::set_pcmhd(false);
+                                    SHARED.native_audio_header_refused.store(true, Ordering::Release);
+                                    SHARED.demux_failed.store(true, Ordering::Release);
+                                    avformat_close_input(&mut fmt);
+                                    free_avio(avio);
+                                    stop = true;
+                                    break;
+                                }
+                                crate::player::log("ff: PCM carrier primer accepted; continuing feed");
                             }
                             let step = headroom.after_audio(pts);
                             if step.first && headroom.granted {

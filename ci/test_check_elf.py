@@ -554,6 +554,37 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("PCMHD_CHUNK", engine)
         self.assertIn("98304", engine)
 
+    def test_pcmhd_primer_breaks_the_caps_deadlock(self):
+        feed = (ROOT / "rust-modules/src/ff.rs").read_text()
+        carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
+        opening_start = feed.index("let pcmhd_requested")
+        opening_end = feed.index("let mut pcmhd_packer")
+        opening = feed[opening_start:opening_end]
+        # All validation stays in the opening path, but the handshake wait does not: the upstream
+        # audio branch needs a first buffer before it emits CAPS, so waiting there deadlocks.
+        self.assertNotIn("pcmhd_wait_ready()", opening)
+        self.assertIn("!dts_iec || rate != 48_000", opening)
+        self.assertNotIn("no carrier bytes fed", opening)
+        self.assertIn("let mut pcmhd_primer_pending = pcmhd;", feed[opening_end:opening_end + 240])
+        # The wait happens after a successful aq_push_gated of the first carrier AU, exactly once.
+        push_at = feed.index("aq_push_gated(", feed.index("pcmhd_au.iter()"))
+        wait_at = feed.index("pcmhd_wait_ready()", push_at)
+        self.assertLess(push_at, wait_at)
+        around = feed[push_at - 200:wait_at + 1200]
+        self.assertIn("if pushed != 0", around)
+        self.assertIn("if pcmhd && pcmhd_primer_pending", around)
+        self.assertIn("pcmhd_primer_pending = false;", around)
+        self.assertIn("primer queued (98304 B)", around)
+        self.assertIn("pcmhd_wait_ready()", around)
+        self.assertIn("one primer chunk (98304 B) was already queued", around)
+        self.assertIn("PCM carrier primer accepted; continuing feed", feed[push_at:wait_at + 2000])
+        self.assertNotIn("no carrier bytes fed", feed)
+        self.assertIn("avformat_close_input(&mut fmt)", around)
+        self.assertIn("SHARED.demux_failed.store(true, Ordering::Release)", around)
+        # Documentation of the helper no longer claims the wait precedes the first chunk.
+        self.assertIn("one primer chunk", carrier)
+        self.assertNotIn("before the demuxer writes its first chunk", carrier)
+
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
         self.assertIn('nj_base::devtrig::read("pcmhd-timeout")', carrier)

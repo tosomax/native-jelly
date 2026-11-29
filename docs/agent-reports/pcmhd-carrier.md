@@ -613,3 +613,33 @@ Nuova strategia: la riscrittura si sposta **a monte**, sul src pad dell'elemento
 Nessun evento viene quindi immesso nel pad del sink dalla sua probe: niente rientranza e niente
 SIGABRT. Invariati: maschera `0x140` del sink, `PCMHD_CAPS`, dichiarazione del Load a 48 kHz,
 timeout, gate armed, divieto di feed e fail-closed.
+
+### Aggiornamento alla revisione `dts-pcm-primer`
+
+La build `45a1bce3` è stabile ma il sink non riceve CAPS/stream-start (`events=0`) e il demuxer
+aspetta 30 s prima di alimentare: il ramo audio a monte produce le CAPS solo dopo il **primo
+buffer**, quindi attendere l'handshake prima di accodare qualsiasi cosa è un deadlock circolare.
+
+Il demuxer ora accoda **un solo chunk carrier reale** (98304 B, 32 ms a 192 kHz) prima dell'attesa:
+
+- in fase di apertura restano tutte le validazioni (route DTS IEC, `rate == 48000`, container, core
+  timing), ma la chiamata a `pcmhd_wait_ready()` è rimossa;
+- `pcmhd_primer_pending` parte uguale a `pcmhd` accanto al packer;
+- il check è nel punto in cui il primo AU `pcmhd` viene accodato con `aq_push_gated`, **dopo** un push
+  riuscito (`pushed == 0`) e non dopo la sola creazione del chunk; il flag viene azzerato prima
+  dell'attesa, quindi il comportamento non si ripete;
+- log attesi:
+  `ff: PCM carrier primer queued (98304 B); waiting for sink CAPS before more audio`, poi
+  `waiting for sink CAPS timeout=Ns` e, se riesce,
+  `ff: PCM carrier primer accepted; continuing feed`;
+- se l'handshake fallisce, il rifiuto dice esplicitamente che un chunk primer è già stato accodato
+  (`... after one primer chunk (98304 B) was already queued`) e riporta hook/create/event counts;
+  non dice più "no carrier bytes fed". Seguono `set_pcmhd(false)`,
+  `native_audio_header_refused`, `demux_failed`, chiusura dell'input e stop del loop, come nel
+  rifiuto precedente;
+- il metodo `pcmhd_wait_ready()` e i suoi timeout restano invariati; invariati anche packer,
+  `PCMHD_CHUNK` (98304 B), il gate armed e la probe C.
+
+Rischio noto: se il sink non è ancora pronto, il primer può essere riprodotto come audio PCM non carrier
+per circa 32 ms prima della CAPS carrier — un pop/breve rumore. È il prezzo per rompere il deadlock;
+il fail-closed resta intatto e il feed successivo è bloccato fino all'handshake.
