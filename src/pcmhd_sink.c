@@ -675,8 +675,12 @@ static int carrier_fields_match(GstStructure *st) {
     && s.structure_get_int(st, "data-rate", &data_rate) && data_rate == 192000
     && s.structure_get_int(st, "data-channels", &data_channels) && data_channels == 8
     && s.structure_get_int(st, "data-bps", &data_bps) && data_bps == 16
-    && s.structure_get_uint(st, "acmod", &acmod) && acmod == 0
-    && s.structure_get_uint64(st, "channel-mask", &channel_mask) && channel_mask == 0xc3f;
+    && s.structure_get_uint(st, "acmod", &acmod) && acmod == 0;
+  /* libpf/queue may strip channel-mask from the carrier CAPS on this firmware (measured: the
+   * renderer sees mask=0/absent). channels=8 is authoritative; accept 0xc3f when present, and
+   * accept 0/absent rather than refusing an otherwise complete carrier. */
+  s.structure_get_uint64(st, "channel-mask", &channel_mask);
+  return channel_mask == 0 || channel_mask == 0xc3f;
 }
 
 /* 0 = not our declared PCM shape, 1 = rewrite required, 2 = already a complete carrier. */

@@ -704,6 +704,11 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   base_caps(&complete, 1);
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
   assert(send_calls == 0 && ready_calls == 1 && refused_calls == 0);
+  /* libpf/queue strips channel-mask on this firmware: mask=0 is still a complete carrier because
+   * channels=8 is authoritative. */
+  complete.channel_mask = 0;
+  expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier with mask=0");
+  assert(ready_calls == 2 && refused_calls == 0);
   nj_pcmhd_disarm();
 }
 
