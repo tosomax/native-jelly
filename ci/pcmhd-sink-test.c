@@ -136,6 +136,25 @@ static void base_caps(GstStructure *st, int es);
 static char hook_log_blob[8192];
 static int hook_log_calls;
 
+/* probeclean seams: the harness emulates the trigger and a successful neutralization WITHOUT
+ * touching the filesystem or inventing a fake GstPad/GHook private layout. */
+static int probeclean_check_calls;
+static int probeclean_present = 1;
+static int neutralize_calls;
+static int neutralize_result = 1;
+static int fake_probeclean_trigger(void) {
+  probeclean_check_calls++;
+  return probeclean_present;
+}
+static int fake_neutralize_renderer_probes(GstPad *pad, uint64_t session) {
+  (void)pad;
+  (void)session;
+  neutralize_calls++;
+  if (neutralize_result)
+    atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
+  return neutralize_result;
+}
+
 void nj_pcmhd_hooks_log(const char *message) {
   hook_log_calls++;
   size_t used = strlen(hook_log_blob);
@@ -558,6 +577,12 @@ static void reset(void) {
   last_real_add_probe_callback = 0;
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
+  probeclean_check_calls = 0;
+  probeclean_present = 1;
+  neutralize_calls = 0;
+  neutralize_result = 1;
+  probeclean_trigger_check = fake_probeclean_trigger;
+  renderer_probe_neutralize = fake_neutralize_renderer_probes;
   last_caps_string[0] = 0;
   make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
   property_ready_on_caps = 0;
@@ -1217,9 +1242,13 @@ static void test_libpf_renderer_probe_suppression(void) {
   assert(last_real_add_probe_callback != libpf_probe_cb);
   assert(sink_pad->ext_id == id && sink_pad->ext_user == &user_marker);
   assert(sink_pad->id != 0 && sink_pad->callback != 0); /* our own probe untouched */
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  /* The interposer is dvbin-safe but diagnostic only: it cannot satisfy the ready gate. That now
+   * requires probeclean, which no add_probe call can trigger. */
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
+  assert(neutralize_calls == 0);
   assert(strstr(hook_log_blob, "suppressed libpf renderer event probe mask=0x40 callback="));
   assert(strstr(hook_log_blob, "replacement id="));
+  assert(strstr(hook_log_blob, "ready requires probeclean"));
   assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, &user_marker, 0) != 0);
   assert(count_needles(hook_log_blob, "suppressed libpf renderer event probe") == 1);
 
@@ -1243,11 +1272,12 @@ static void test_synthetic_segment_gates_ready(void) {
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  /* Five ready facts: libpf probe suppressed, stream-start and segment seen at the sink, carrier
-   * CAPS seen at the sink, synthetic segment delivered. Order is segment -> CAPS. */
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  /* Five ready facts: probe neutralized by probeclean, stream-start and segment seen at the sink,
+   * carrier CAPS seen at the sink, synthetic segment delivered. Order is segment -> CAPS. The first
+   * sink event performs the one-shot neutralization through the no-I/O harness seam. */
   assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(neutralize_calls == 1 && probeclean_check_calls == 1);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
   assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
   assert(ready_calls == 0); /* segment and CAPS still missing */
 
@@ -1279,7 +1309,7 @@ static void test_ready_requires_stream_start(void) {
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+  /* The first CAPS event neutralizes the probe; the interposer alone would not set the flag. */
 
   base_caps(&st, 0);
   st.rate = 48000;
@@ -1299,8 +1329,8 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
   assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(neutralize_calls == 1);
 
   /* The deferred thread bypasses on_resample_event: it must synthesize the segment itself. */
   struct deferred_caps *d = calloc(1, sizeof(*d));
@@ -1329,6 +1359,41 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   nj_pcmhd_disarm();
 }
 
+/* The trigger is the ONLY path to private-offset reads. With no trigger, the first sink event must
+ * check once, never call the neutralizer, refuse the carrier, and never signal ready. The harness
+ * fake counts calls and deliberately reads nothing, so no invented GHook layout is involved. */
+static void test_probeclean_trigger_absent_never_neutralizes(void) {
+  reset();
+  install_for_test();
+  probeclean_present = 0;
+
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(probeclean_check_calls == 1 && neutralize_calls == 0);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
+  assert(refused_calls == 1 && ready_calls == 0 && armed == 0);
+  assert(strstr(hook_log_blob, "probeclean trigger absent; no private offsets read"));
+  assert(strstr(hook_log_blob, "REFUSED session=1: renderer probe not neutralized"));
+  assert(!strstr(hook_log_blob, "renderer probe id="));
+
+  /* A later event in the same generation neither retries the trigger nor walks a probe list. */
+  assert(invoke_event("GstEventSegment", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(probeclean_check_calls == 1 && neutralize_calls == 0);
+  nj_pcmhd_disarm();
+}
+
+/* A failed neutralization must preserve the event but leave Rust refused, with no feed. */
+static void test_probeclean_failure_fails_closed(void) {
+  reset();
+  install_for_test();
+  neutralize_result = 0;
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(probeclean_check_calls == 1 && neutralize_calls == 1);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
+  assert(refused_calls == 1 && ready_calls == 0 && armed == 0);
+  assert(!strstr(hook_log_blob, "probe removed after"));
+  nj_pcmhd_disarm();
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -1346,6 +1411,8 @@ int main(void) {
   test_libpf_renderer_probe_suppression();
   test_ready_requires_stream_start();
   test_deferred_caps_path_synthesizes_segment();
+  test_probeclean_trigger_absent_never_neutralizes();
+  test_probeclean_failure_fails_closed();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

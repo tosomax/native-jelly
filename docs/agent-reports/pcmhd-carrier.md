@@ -816,3 +816,57 @@ Correzioni:
 L'harness distingue ora la probe propria da quella esterna di libpf (ID/callback/user separati),
 verifica la no-op con ID valido, il percorso deferred, l'ordine stream-start→segment→CAPS e che il
 ready non arrivi senza stream-start.
+
+### Aggiornamento `pcmhd-probe-ident`: neutralizzazione one-shot con trigger app-scoped
+
+**Evidenza TV che ha richiesto questo cambio**: il wrapper `gst_pad_add_probe` è stato chiamato una
+sola volta durante `dvbin`, con `pad=NULL` e `type=0x72`. La probe che droppa `stream-start`,
+`segment` e CAPS su `lgaudiorender0:sink` **non** passa quindi da quell'interpositore: va enumerata
+direttamente sulla lista di probe del pad. L'interpositore resta (è innocuo e serve a `dvbin`), ma
+**non** più imposta `renderer_probe_suppressed`: il ready dipende ora solo da una neutralizzazione
+riuscita.
+
+Il trigger è un file opzionale, app-scoped, `/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean`
+con fallback `/tmp/nativejelly-pcmhd-probeclean`. **Senza il trigger nessun offset privato viene
+letto**: il controllo avviene una sola volta per sessione (`probeclean_attempted_session`, CAS
+dedicato) alla prima event probe che raggiunge il sink, subito dopo i controlli di sessione/armed/event
+e **prima** di gestire `stream-start`, `segment` o CAPS. Se il trigger manca, la C fa fail-closed
+(`REFUSED ... renderer probe not neutralized: probeclean trigger absent`) e ripristina l'evento
+returning `OK`; se la neutralizzazione fallisce, fa lo stesso senza ripetere la pulizia sugli eventi
+successivi.
+
+Gli offset sono presi dal **DWARF reale di libgstreamer 1.24.0.0 della TV** (32-bit ARM), non da
+header upstream:
+
+| struct | campo | offset | nota |
+|---|---|---|---|
+| `_GstPad` (size 304) | `probes` (`GHookList*`) | 104 | lista probe del pad |
+| `_GstPad` | `num_probes` (`guint`) | 272 | 1..64 |
+| `_GHookList` (size 28) | `hook_size` (`guint16`) | 4 | 32..512 |
+| `_GHookList` | `is_setup` (`guint8`) | 6 | deve essere 1 |
+| `_GHookList` | `hooks` (`GHook*`) | 8 | nonnull, allineato ≥4 |
+| `_GHook` (size 32) | `next` | 4 | allineato ≥4 o NULL |
+| `_GHook` | `hook_id` (`gulong`) | 16 | nonzero |
+| `_GHook` | `flags` (`guint`) | 20 | `G_HOOK_FLAG_ACTIVE=1`; `mask = flags >> G_HOOK_FLAG_USER_SHIFT(4)` |
+| `_GHook` | `func` | 24 | `dladdr((void*)((uintptr_t)func & ~1u), &Dl_info)` (Thumb) |
+
+La validazione runtime blocca tutto prima di leggere la lista: target a 32 bit, `num_probes` 1..64,
+puntatori allineati almeno 4, `hook_size` 32..512, `is_setup==1`, `hooks` nonnull. La traversata ha
+limite 64, rileva cicli tramite puntatori già visitati, richiede `walked == num_probes` (lista
+stabile) e valida ogni hook (`func`/`hook_id` nonzero, `next` allineato o NULL). Ogni hook viene
+loggato con `session=N renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s` (modulo e
+simbolo da `dladdr`, `?` se sconosciuti).
+
+**Gli hook senza `G_HOOK_FLAG_ACTIVE` (`flags & 1 == 0`) vengono solo loggati e non rimossi.** Sono
+candidati alla rimozione solo gli hook attivi con `(mask & 0x40) != 0` (EVENT_DOWNSTREAM) e callback
+diverso dalla nostra `on_event`: le probe nostre e quelle downstream con maschera diversa restano
+intatte. **Tutti gli ID candidati vengono raccolti durante la traversata**; la lista viene chiusa e
+solo dopo si chiama la pubblica `gst_pad_remove_probe()` per ciascun ID, loggando
+`removed renderer event probe id=%lu module=%s`: la lista non viene mai mutata mentre viene letta.
+
+Se almeno una probe è stata rimossa, `renderer_probe_suppressed=1` e il ready può scattare (con gli
+altri quattro fatti). Se non c'è nessuna probe esterna downstream o il layout è invalido, i due casi
+sono loggati con righe distinte (`no external downstream renderer probe ...` vs
+`probeclean layout invalid: ...`), scatta il fail-closed e il feed resta bloccato. L'harness host
+non crea il trigger: sostituisce le due funzioni con fake che non fanno I/O e non inventano layout
+finti, e verifica che senza trigger la neutralizzazione non venga mai chiamata.

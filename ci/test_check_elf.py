@@ -374,7 +374,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
                        hook.index("/* pcmhd_lock must be held. libpf's Load declares PCM")]
         self.assertNotIn("g_object_set", install)
         self.assertNotIn("g_object_get", install)
-        on_event = hook[hook.index("static int on_event("):hook.index("/* pcmhd_lock must be held. get_static_pad")]
+        on_event = hook[hook.index("static int on_event(GstPad *pad, void *info, void *user) {"):hook.index("/* pcmhd_lock must be held. get_static_pad")]
         self.assertIn("pthread_mutex_lock(&pcmhd_lock);", on_event)
         self.assertIn("verify_multi_ch_on_caps_locked(pad, session)", on_event)
         self.assertLess(on_event.index("verify_multi_ch_on_caps_locked(pad, session)"),
@@ -551,7 +551,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("int ok = s.send_event(d->pad, event);", hook)
         self.assertIn("deferred carrier caps sent rate=%d ok=%d", hook)
         self.assertIn("s.object_ref(pad);", hook)
-        sink_start = hook.index("static int on_event(")
+        sink_start = hook.index("static int on_event(GstPad *pad, void *info, void *user) {")
         self.assertNotIn("s.send_event", hook[sink_start:hook.index("/* libpf's probe on audioresample0:src")])
         self.assertIn("schedule_deferred_caps(pad, caps, session);", hook[sink_start:start])
         self.assertIn("nj_pcmhd_sink_ready(session);", hook)
@@ -690,7 +690,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("src_probe_pad_ref(d->session)", deferred)
         self.assertIn("send_synthetic_segment(src, d->session, d->rate)", deferred)
         self.assertIn("deferred carrier: synthetic segment not delivered", deferred)
-        sink_start = hook.index("static int on_event(")
+        sink_start = hook.index("static int on_event(GstPad *pad, void *info, void *user) {")
         sink_end = hook.index("/* libpf's probe on audioresample0:src", sink_start)
         sink = hook[sink_start:sink_end]
         self.assertIn("atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)", sink)
@@ -738,7 +738,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("pad == current_pad && type == 0x40", hook)
         self.assertIn("real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)", hook)
         self.assertIn("callback=%p replacement id=%lu", hook)
-        self.assertIn("if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed", hook)
+        self.assertIn("ready requires probeclean", hook)
+        self.assertIn("told_probe_noop", hook)
+        self.assertNotIn("if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed", hook)
         self.assertIn("return real(pad, type, callback, user_data, destroy_data);", hook)
         self.assertIn("-Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
         self.assertIn("test_libpf_renderer_probe_suppression", harness)
@@ -750,6 +752,71 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("sink_pad->ext_user == &user_marker", harness)
         self.assertIn("last_real_add_probe_callback != libpf_probe_cb", harness)
         self.assertIn("last_real_add_probe_mask == 0x200", harness)
+
+    def test_probeclean_is_trigger_gated_and_validates_the_real_layout(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        # Two app-scoped trigger paths; without either, no private offset is read.
+        self.assertIn('"/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"', hook)
+        self.assertIn('"/tmp/nativejelly-pcmhd-probeclean"', hook)
+        self.assertIn("static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;", hook)
+        # Offsets from the TV's real libgstreamer 1.24.0.0 DWARF (30 GHook/GstPad facts).
+        for define, value in (
+            ("PCMHD_PAD_OFF_PROBES", "104u"), ("PCMHD_PAD_OFF_NUM_PROBES", "272u"),
+            ("PCMHD_HOOK_LIST_OFF_HOOK_SIZE", "4u"), ("PCMHD_HOOK_LIST_OFF_IS_SETUP", "6u"),
+            ("PCMHD_HOOK_LIST_OFF_HOOKS", "8u"), ("PCMHD_HOOK_OFF_NEXT", "4u"),
+            ("PCMHD_HOOK_OFF_HOOK_ID", "16u"), ("PCMHD_HOOK_OFF_FLAGS", "20u"),
+            ("PCMHD_HOOK_OFF_FUNC", "24u"), ("PCMHD_HOOK_FLAG_ACTIVE", "1u"),
+            ("PCMHD_HOOK_FLAG_USER_SHIFT", "4u"),
+        ):
+            self.assertIn(f"#define {define} {value}", hook)
+        self.assertIn("static int neutralize_renderer_probes(GstPad *pad, uint64_t session)", hook)
+        self.assertIn("static int (*renderer_probe_neutralize)(GstPad *, uint64_t)",
+                      hook)
+        # Runtime validation before any private read, and a bounded/cycle-checked walk.
+        for needle in ("num_probes < 1u", "num_probes > PCMHD_MAX_PROBES",
+                       "hook_size < PCMHD_HOOK_SIZE_MIN", "hook_size > PCMHD_HOOK_SIZE_MAX",
+                       "is_setup != 1u", "probeclean_aligned(hook_list)",
+                       "probe list cycle", "walked >= num_probes", "walked != num_probes",
+                       "hook func/id/next invalid", "sizeof(void *) != 4u"):
+            self.assertIn(needle, hook, f"missing layout guard: {needle}")
+        # Inactive hooks are logged but skipped; only foreign EVENT_DOWNSTREAM hooks are candidates.
+        self.assertIn("(flags & PCMHD_HOOK_FLAG_ACTIVE) && (mask & 0x40u) != 0", hook)
+        self.assertIn("func != ((uintptr_t)(void *)&on_event & ~(uintptr_t)1u)", hook)
+        self.assertIn("dladdr((void *)func, &info)", hook)
+        self.assertIn("renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s", hook)
+        # All removals happen AFTER the walk closes, never while mutating the traversed list.
+        walk = hook.index("while (hook) {")
+        remove = hook.index("s.remove_probe(pad, candidates[i].id);")
+        self.assertGreater(remove, walk)
+        self.assertIn("The list is CLOSED: only now may a public removal mutate it.", hook)
+        self.assertIn("removed renderer event probe id=%lu module=%s", hook)
+        # Distinct fail-closed lines; both refuse without feeding.
+        self.assertIn("probeclean layout invalid: %s", hook)
+        self.assertIn("no external downstream renderer probe on pad=%p", hook)
+        self.assertIn('"renderer probe layout invalid; no private offsets trusted"', hook)
+        self.assertIn('"no external downstream renderer probe to neutralize"', hook)
+        # One attempt per session, before any stream-start/segment/CAPS handling.
+        self.assertIn("atomic_compare_exchange_strong_explicit(&probeclean_attempted_session",
+                      hook)
+        on_event = hook[hook.index("static int on_event(GstPad *pad, void *info, void *user) {"):
+                        hook.index("/* pcmhd_lock must be held. get_static_pad")]
+        self.assertIn("renderer_probe_neutralize(pad, session)", on_event)
+        self.assertLess(on_event.index("renderer_probe_neutralize(pad, session)"),
+                        on_event.index('!strcmp(label, "stream-start")'))
+        self.assertLess(on_event.index("renderer_probe_neutralize(pad, session)"),
+                        on_event.index("state = is_our_pcm(caps);"))
+        # The harness emulates the trigger without filesystem I/O or a fake private layout.
+        self.assertIn("static int probeclean_check_calls;", harness)
+        self.assertIn("static int probeclean_present = 1;", harness)
+        self.assertIn("probeclean_trigger_check = fake_probeclean_trigger;", harness)
+        self.assertIn("renderer_probe_neutralize = fake_neutralize_renderer_probes;", harness)
+        fake = harness[harness.index("static int fake_probeclean_trigger(void)"):
+                       harness.index("void nj_pcmhd_hooks_log(")]
+        self.assertNotIn("fopen", fake)
+        self.assertIn("test_probeclean_trigger_absent_never_neutralizes", harness)
+        self.assertIn("test_probeclean_failure_fails_closed", harness)
+        self.assertIn("neutralize_calls == 0", harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()

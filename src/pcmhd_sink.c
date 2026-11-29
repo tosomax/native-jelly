@@ -72,6 +72,33 @@ extern void nj_pcmhd_hooks_log(const char *message);
 #define PCMHD_PROBE_OK 0
 #define PCMHD_PROBE_DROP 1
 
+/* App-scoped, one-shot renderer cleanup. WITHOUT either trigger file NO private offset is read:
+ * a TV run showed the add_probe wrapper called only once during dvbin (pad=NULL, type=0x72), so the
+ * interposer cannot be the path that installs the probe dropping stream-start/segment/CAPS on
+ * lgaudiorender0:sink. The probe list must therefore be enumerated on the pad itself. */
+#define PCMHD_PROBECLEAN_PRIMARY \
+  "/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"
+#define PCMHD_PROBECLEAN_FALLBACK "/tmp/nativejelly-pcmhd-probeclean"
+
+/* GHook/GstPad layout from the REAL DWARF of libgstreamer 1.24.0.0 on the television (32-bit ARM).
+ * These offsets are NOT portable and are never used unless the trigger above is present. Every
+ * read is gated by the runtime validation in neutralize_renderer_probes(). */
+#define PCMHD_PAD_OFF_PROBES 104u         /* GstPad.probes: GHookList* */
+#define PCMHD_PAD_OFF_NUM_PROBES 272u     /* GstPad.num_probes: guint */
+#define PCMHD_HOOK_LIST_OFF_HOOK_SIZE 4u  /* GHookList.hook_size: guint16 */
+#define PCMHD_HOOK_LIST_OFF_IS_SETUP 6u   /* GHookList.is_setup: guint8 */
+#define PCMHD_HOOK_LIST_OFF_HOOKS 8u      /* GHookList.hooks: GHook* */
+#define PCMHD_HOOK_OFF_NEXT 4u            /* GHook.next: GHook* */
+#define PCMHD_HOOK_OFF_HOOK_ID 16u        /* GHook.hook_id: gulong (32-bit on target) */
+#define PCMHD_HOOK_OFF_FLAGS 20u          /* GHook.flags: guint */
+#define PCMHD_HOOK_OFF_FUNC 24u           /* GHook.func: GHookFunc */
+#define PCMHD_HOOK_FLAG_ACTIVE 1u         /* G_HOOK_FLAG_ACTIVE */
+#define PCMHD_HOOK_FLAG_USER_SHIFT 4u     /* G_HOOK_FLAG_USER_SHIFT; mask = flags >> 4 */
+#define PCMHD_MAX_PROBES 64u
+#define PCMHD_HOOK_SIZE_MIN 32u
+#define PCMHD_HOOK_SIZE_MAX 512u
+#define PCMHD_PROBECLEAN_MODULE_MAX 64u
+
 typedef struct GstElement GstElement;
 typedef struct GstElementFactory GstElementFactory;
 typedef struct GstPad GstPad;
@@ -213,12 +240,16 @@ static _Atomic unsigned synthetic_segment_sent;
 static _Atomic unsigned synthetic_segment_ok;
 /* libpf's own renderer probe must be neutralized; ready requires all five facts below. */
 static _Atomic unsigned renderer_probe_suppressed;
+/* One probeclean attempt per arming generation, independent of the event counters. */
+static _Atomic uint64_t probeclean_attempted_session;
 static _Atomic unsigned sink_stream_start_seen;
 static _Atomic unsigned sink_segment_seen;
 static _Atomic unsigned told_ready;
 static _Atomic unsigned told_synthetic_segment;
 /* Bounded diagnostic for the add_probe interposer: proves whether libpf reaches it and which pad. */
 static _Atomic unsigned told_add_probe_observe;
+/* The interposer's no-op is diagnostic only: it never satisfies the ready gate. */
+static _Atomic unsigned told_probe_noop;
 /* One synthetic segment per session, even when the deferred thread and the streaming callback
  * both notice the CAPS. */
 static pthread_mutex_t synthetic_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -456,11 +487,13 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&synthetic_segment_sent, 0, memory_order_relaxed);
   atomic_store_explicit(&synthetic_segment_ok, 0, memory_order_relaxed);
   atomic_store_explicit(&renderer_probe_suppressed, 0, memory_order_relaxed);
+  atomic_store_explicit(&probeclean_attempted_session, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_stream_start_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_segment_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&told_ready, 0, memory_order_relaxed);
   atomic_store_explicit(&told_synthetic_segment, 0, memory_order_relaxed);
   atomic_store_explicit(&told_add_probe_observe, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_probe_noop, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -473,6 +506,155 @@ static void refuse_carrier(uint64_t session, const char *why) {
     sink_log("REFUSED session=%llu: %s", (unsigned long long)session, why);
   nj_pcmhd_sink_refused(session);
 }
+
+/* Forward declaration: our sink probe is recognized by its callback and is NEVER removed. */
+static int on_event(GstPad *pad, void *info, void *user);
+
+/* Private-layout readers. memcpy keeps the reads aligned-safe and aliasing-safe; every field is
+ * validated before these helpers run, and the whole block is reachable only through the trigger. */
+static uint16_t probeclean_u16(const unsigned char *p) {
+  uint16_t v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+static uint32_t probeclean_u32(const unsigned char *p) {
+  uint32_t v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+static void *probeclean_ptr(const unsigned char *p) {
+  uint32_t v;
+  memcpy(&v, p, sizeof(v));
+  return (void *)(uintptr_t)v;
+}
+static int probeclean_aligned(const void *p) {
+  return (((uintptr_t)p) & 3u) == 0;
+}
+
+/* Real app-scoped trigger check, mirroring the other dev triggers' two paths. The host harness
+ * replaces the function pointer below, so it performs NO filesystem I/O and never touches a fake
+ * GstPad layout. */
+static int probeclean_trigger_file(void) {
+  FILE *f = fopen(PCMHD_PROBECLEAN_PRIMARY, "r");
+  if (!f)
+    f = fopen(PCMHD_PROBECLEAN_FALLBACK, "r");
+  if (!f)
+    return 0;
+  fclose(f);
+  return 1;
+}
+static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;
+
+struct probeclean_candidate {
+  unsigned long id;
+  char module[PCMHD_PROBECLEAN_MODULE_MAX];
+};
+
+/* Enumerate the sink pad's GHookList and remove ONLY foreign, active, EVENT_DOWNSTREAM probes.
+ * Returns 1 when at least one was removed (ready may fire); 0 after logging a distinct fail-closed
+ * reason and refusing the carrier. No private offset is read when the trigger is absent. */
+static int neutralize_renderer_probes(GstPad *pad, uint64_t session) {
+  struct probeclean_candidate candidates[PCMHD_MAX_PROBES];
+  const void *visited[PCMHD_MAX_PROBES];
+  unsigned candidate_count = 0, walked = 0;
+  const char *bad = 0;
+
+  if (sizeof(void *) != 4u) {
+    bad = "private layout is 32-bit ARM only";
+    goto invalid;
+  }
+  if (!pad || !probeclean_aligned(pad) || !s.remove_probe) {
+    bad = "no sink pad or no public gst_pad_remove_probe";
+    goto invalid;
+  }
+  const unsigned char *pad_bytes = (const unsigned char *)pad;
+  uint32_t num_probes = probeclean_u32(pad_bytes + PCMHD_PAD_OFF_NUM_PROBES);
+  void *hook_list = probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES);
+  if (num_probes < 1u || num_probes > PCMHD_MAX_PROBES)
+    { bad = "num_probes out of range"; goto invalid; }
+  if (!hook_list || !probeclean_aligned(hook_list))
+    { bad = "probes pointer null/misaligned"; goto invalid; }
+
+  const unsigned char *list = (const unsigned char *)hook_list;
+  uint16_t hook_size = probeclean_u16(list + PCMHD_HOOK_LIST_OFF_HOOK_SIZE);
+  uint8_t is_setup = list[PCMHD_HOOK_LIST_OFF_IS_SETUP];
+  void *hook = probeclean_ptr(list + PCMHD_HOOK_LIST_OFF_HOOKS);
+  if ((unsigned)hook_size < PCMHD_HOOK_SIZE_MIN || (unsigned)hook_size > PCMHD_HOOK_SIZE_MAX)
+    { bad = "hook_size out of range"; goto invalid; }
+  if ((unsigned)is_setup != 1u)
+    { bad = "is_setup not plausible"; goto invalid; }
+  if (!hook || !probeclean_aligned(hook))
+    { bad = "hooks pointer null/misaligned"; goto invalid; }
+
+  while (hook) {
+    if (walked >= num_probes || walked >= PCMHD_MAX_PROBES)
+      { bad = "probe list longer than num_probes"; goto invalid; }
+    for (unsigned i = 0; i < walked; i++)
+      if (visited[i] == hook)
+        { bad = "probe list cycle"; goto invalid; }
+    visited[walked] = hook;
+
+    const unsigned char *h = (const unsigned char *)hook;
+    void *func_raw = probeclean_ptr(h + PCMHD_HOOK_OFF_FUNC);
+    /* ARM Thumb callback pointers carry bit 0; mask it for dladdr and callback comparison. */
+    uintptr_t func = (uintptr_t)func_raw & ~(uintptr_t)1u;
+    uint32_t flags = probeclean_u32(h + PCMHD_HOOK_OFF_FLAGS);
+    uint32_t mask = flags >> PCMHD_HOOK_FLAG_USER_SHIFT;
+    unsigned long id = (unsigned long)probeclean_u32(h + PCMHD_HOOK_OFF_HOOK_ID);
+    void *next = probeclean_ptr(h + PCMHD_HOOK_OFF_NEXT);
+    if (!func || !id || (next && !probeclean_aligned(next)))
+      { bad = "hook func/id/next invalid"; goto invalid; }
+
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    int have_info = dladdr((void *)func, &info);
+    const char *module = have_info && info.dli_fname ? info.dli_fname : "?";
+    const char *symbol = have_info && info.dli_sname ? info.dli_sname : "?";
+    sink_log("session=%llu renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s flags=0x%x",
+             (unsigned long long)session, id, mask, (void *)func, module, symbol, flags);
+
+    /* Inactive hooks are logged but never removed. Our own sink probe carries mask 0x140 and is
+     * recognized by its callback; probes with other masks are downstream/ours and stay untouched. */
+    if ((flags & PCMHD_HOOK_FLAG_ACTIVE) && (mask & 0x40u) != 0
+        && func != ((uintptr_t)(void *)&on_event & ~(uintptr_t)1u)
+        && candidate_count < PCMHD_MAX_PROBES) {
+      candidates[candidate_count].id = id;
+      snprintf(candidates[candidate_count].module, sizeof(candidates[candidate_count].module),
+               "%s", module);
+      candidate_count++;
+    }
+    walked++;
+    hook = next;
+  }
+  if (walked != num_probes)
+    { bad = "probe list changed while reading"; goto invalid; }
+
+  /* The list is CLOSED: only now may a public removal mutate it. */
+  if (!candidate_count) {
+    sink_log("session=%llu no external downstream renderer probe on pad=%p (num_probes=%u)",
+             (unsigned long long)session, (void *)pad, num_probes);
+    refuse_carrier(session, "no external downstream renderer probe to neutralize");
+    return 0;
+  }
+  for (unsigned i = 0; i < candidate_count; i++) {
+    s.remove_probe(pad, candidates[i].id);
+    sink_log("session=%llu removed renderer event probe id=%lu module=%s",
+             (unsigned long long)session, candidates[i].id, candidates[i].module);
+  }
+  atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
+  sink_log("session=%llu renderer probes neutralized count=%u",
+           (unsigned long long)session, candidate_count);
+  return 1;
+
+invalid:
+  sink_log("session=%llu probeclean layout invalid: %s",
+           (unsigned long long)session, bad ? bad : "unknown");
+  refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
+  return 0;
+}
+
+/* Harness seam: it supplies a fake that succeeds without reading a fake GstPad layout. */
+static int (*renderer_probe_neutralize)(GstPad *, uint64_t) = neutralize_renderer_probes;
 
 /* RTLD_NOLOAD never loads anything new; the plain retry covers a soname promoted before first use. */
 static void *lib(const char *soname) {
@@ -972,6 +1154,32 @@ static int on_event(GstPad *pad, void *info, void *user) {
   }
   if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event)
     return PCMHD_PROBE_OK;
+
+  /* Exactly ONE neutralization attempt per session, on the first event that reaches this probe.
+   * Without the app-scoped trigger file no private offset is read at all; the interposer alone is
+   * not sufficient evidence (TV: its only call was a dvbin pad=NULL/type=0x72). A failed attempt
+   * preserves the event (OK) but leaves Rust refused, so no carrier byte is ever fed. */
+  uint64_t attempted = atomic_load_explicit(&probeclean_attempted_session, memory_order_relaxed);
+  if (attempted != session) {
+    uint64_t expected = attempted;
+    if (!atomic_compare_exchange_strong_explicit(&probeclean_attempted_session, &expected, session,
+                                                 memory_order_relaxed, memory_order_relaxed))
+      return PCMHD_PROBE_OK;
+    if (!probeclean_trigger_check()) {
+      sink_log("session=%llu probeclean trigger absent; no private offsets read",
+               (unsigned long long)session);
+      refuse_carrier(session, "renderer probe not neutralized: probeclean trigger absent");
+      return PCMHD_PROBE_OK;
+    }
+    if (!renderer_probe_neutralize(pad, session)) {
+      /* The neutralizer already logged the specific fail-closed reason and refused the carrier. */
+      return PCMHD_PROBE_OK;
+    }
+  } else if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)) {
+    /* An earlier event consumed the one attempt and failed; Rust stayed refused. */
+    return PCMHD_PROBE_OK;
+  }
+
   /* stream-start counts only once the libpf probe has been neutralized; before that libpf itself
    * drops it, so it is not evidence the renderer saw it. */
   if (label && !strcmp(label, "stream-start")) {
@@ -1435,10 +1643,11 @@ unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,
   if (!real)
     return 0;
   if (suppress) {
-    /* Keep libpf's data/destroy arguments; only the callback becomes harmless. */
+    /* Keep libpf's data/destroy arguments; only the callback becomes harmless. This is a dvbin-safe
+     * diagnostic: the READY gate now requires a successful probeclean enumeration instead. */
     unsigned long id = real(pad, type, libpf_noop_probe_cb, user_data, destroy_data);
-    if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu suppressed libpf renderer event probe mask=0x40 callback=%p replacement id=%lu",
+    if (id && atomic_fetch_add_explicit(&told_probe_noop, 1, memory_order_relaxed) == 0)
+      sink_log("session=%llu suppressed libpf renderer event probe mask=0x40 callback=%p replacement id=%lu (ready requires probeclean)",
                (unsigned long long)session, (void *)callback, id);
     return id;
   }

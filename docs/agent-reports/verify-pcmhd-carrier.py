@@ -391,12 +391,38 @@ check('libpf renderer probe is replaced by a valid no-op probe, never a zero id'
       and 'static pthread_mutex_t sym_lock' in hook
       and 'real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)' in hook
       and 'callback=%p replacement id=%lu' in hook
-      and 'if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed' in hook
+      and 'ready requires probeclean' in hook
       and 'return real(pad, type, callback, user_data, destroy_data);' in hook
       and 'pad == current_pad && type == 0x40' in hook
       and '-Wl,--export-dynamic-symbol=gst_pad_add_probe' in makefile
       and 'sink_pad->ext_user == &user_marker' in harness
       and 'ext_callback' in harness)
+check('probeclean trigger gates every private GstPad/GHook offset read',
+      '"/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"' in hook
+      and '"/tmp/nativejelly-pcmhd-probeclean"' in hook
+      and 'static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;' in hook
+      and 'static int neutralize_renderer_probes(GstPad *pad, uint64_t session)' in hook
+      and 'renderer_probe_neutralize(pad, session)' in hook
+      and 'atomic_compare_exchange_strong_explicit(&probeclean_attempted_session' in hook
+      and 'test_probeclean_trigger_absent_never_neutralizes' in harness
+      and 'fake_probeclean_trigger' in harness)
+check('probeclean uses the TV 1.24.0.0 DWARF layout with runtime validation',
+      re.search(r'#define PCMHD_PAD_OFF_PROBES 104u\b', hook) is not None
+      and re.search(r'#define PCMHD_PAD_OFF_NUM_PROBES 272u\b', hook) is not None
+      and re.search(r'#define PCMHD_HOOK_OFF_HOOK_ID 16u\b', hook) is not None
+      and re.search(r'#define PCMHD_HOOK_OFF_FLAGS 20u\b', hook) is not None
+      and re.search(r'#define PCMHD_HOOK_OFF_FUNC 24u\b', hook) is not None
+      and 'num_probes < 1u' in hook
+      and 'hook_size < PCMHD_HOOK_SIZE_MIN' in hook
+      and 'probe list cycle' in hook
+      and '(flags & PCMHD_HOOK_FLAG_ACTIVE)' in hook
+      and 'dladdr((void *)func, &info)' in hook)
+check('renderer probes are removed only after the list walk closes',
+      hook.index('s.remove_probe(pad, candidates[i].id);')
+      > hook.index('while (hook) {')
+      and 'removed renderer event probe id=%lu module=%s' in hook
+      and 'probeclean layout invalid: %s' in hook
+      and 'no external downstream renderer probe on pad=%p' in hook)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook
