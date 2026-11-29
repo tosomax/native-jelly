@@ -143,7 +143,8 @@ struct syms {
   g_free_fn g_free_sym;
   get_pad_fn get_static_pad;
   get_parent_fn get_parent;
-  add_probe_fn add_probe;
+  add_probe_fn add_probe;          /* real function used to install our own probes */
+  add_probe_fn forward_add_probe;  /* real function used by the exported interposer */
   remove_probe_fn remove_probe;
   send_event_fn send_event;
   pad_get_peer_fn get_peer;
@@ -1401,9 +1402,9 @@ static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user) {
 static add_probe_fn real_add_probe(void) {
   add_probe_fn real;
   pthread_mutex_lock(&sym_lock);
-  if (!s.add_probe)
-    s.add_probe = resolve_real_add_probe_locked();
-  real = s.add_probe;
+  if (!s.forward_add_probe)
+    s.forward_add_probe = resolve_real_add_probe_locked();
+  real = s.forward_add_probe;
   pthread_mutex_unlock(&sym_lock);
   return real;
 }

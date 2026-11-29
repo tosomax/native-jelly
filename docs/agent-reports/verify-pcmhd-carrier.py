@@ -385,6 +385,8 @@ check('libpf renderer probe is replaced by a valid no-op probe, never a zero id'
       and 'static add_probe_fn resolve_hook_add_probe_locked(void)' in hook
       and 's.add_probe = resolve_hook_add_probe_locked();' in hook
       and 'static add_probe_fn resolve_real_add_probe_locked(void)' in hook
+      and 'add_probe_fn forward_add_probe;' in hook
+      and 's.forward_add_probe = resolve_real_add_probe_locked();' in hook
       and '(void *)fn == (void *)&gst_pad_add_probe' in hook
       and 'static pthread_mutex_t sym_lock' in hook
       and 'real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)' in hook
