@@ -100,6 +100,11 @@ typedef int (*send_event_fn)(GstPad *, GstEvent *);
 typedef GstPad *(*pad_get_peer_fn)(GstPad *);
 /* Sticky events must be COPIED: gst_pad_send_event consumes the event it is given. */
 typedef GstEvent *(*event_copy_fn)(const GstEvent *);
+/* gst_segment_init takes a GstFormat (GST_FORMAT_TIME == 3 in the public enum). The public ABI
+ * initializes start/position and rate without ever touching a private GstSegment field by hand. */
+typedef struct GstSegment GstSegment;
+typedef void (*segment_init_fn)(GstSegment *, unsigned int);
+typedef GstEvent *(*event_new_segment_fn)(const GstSegment *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -138,6 +143,8 @@ struct syms {
   send_event_fn send_event;
   pad_get_peer_fn get_peer;
   event_copy_fn copy_event;
+  segment_init_fn segment_init;
+  event_new_segment_fn new_segment;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -193,6 +200,13 @@ static _Atomic unsigned told_start_forward;
 static _Atomic unsigned told_segment_forward;
 static _Atomic unsigned told_start_renderer;
 static _Atomic unsigned told_segment_renderer;
+/* The ready signal is deferred until a segment arrives AFTER the carrier CAPS. */
+static _Atomic unsigned carrier_caps_seen;
+static _Atomic unsigned synthetic_segment_sent;
+/* Ready is allowed only when BOTH synthetic deliveries succeeded. */
+static _Atomic unsigned synthetic_segment_ok;
+static _Atomic unsigned told_ready_on_segment;
+static _Atomic unsigned told_synthetic_segment;
 /* The audio appsrc caps property is set/logged once per session. */
 static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
@@ -421,6 +435,11 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_segment_forward, 0, memory_order_relaxed);
   atomic_store_explicit(&told_start_renderer, 0, memory_order_relaxed);
   atomic_store_explicit(&told_segment_renderer, 0, memory_order_relaxed);
+  atomic_store_explicit(&carrier_caps_seen, 0, memory_order_relaxed);
+  atomic_store_explicit(&synthetic_segment_sent, 0, memory_order_relaxed);
+  atomic_store_explicit(&synthetic_segment_ok, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_ready_on_segment, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_synthetic_segment, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -529,6 +548,8 @@ static int resolve_probe_locked(void) {
   /* Peer injection bypasses the libpf probe that drops CAPS on our own src pad. */
   SYM(get_peer, "gst_pad_get_peer");
   SYM(copy_event, "gst_event_copy");
+  SYM(segment_init, "gst_segment_init");
+  SYM(new_segment, "gst_event_new_segment");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -822,6 +843,18 @@ static int on_event(GstPad *pad, void *info, void *user) {
   }
   if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event)
     return PCMHD_PROBE_OK;
+  /* A segment is the gate for the feed: only after the renderer has seen carrier CAPS and then a
+   * segment may Rust start feeding. The synthetic segment supplies this ordering guarantee. */
+  if (label && !strcmp(label, "segment")
+      && atomic_load_explicit(&carrier_caps_seen, memory_order_relaxed)
+      && atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed)) {
+    if (atomic_fetch_add_explicit(&told_ready_on_segment, 1, memory_order_relaxed) == 0) {
+      sink_log("session=%llu segment received after carrier CAPS; sink ready",
+               (unsigned long long)session);
+      nj_pcmhd_sink_ready(session);
+    }
+    return PCMHD_PROBE_OK;
+  }
   if (!label || strcmp(label, "caps"))
     return PCMHD_PROBE_OK;
   s.event_parse_caps(event, &caps);
@@ -851,8 +884,10 @@ static int on_event(GstPad *pad, void *info, void *user) {
   }
   if (state == 2) {
     if (atomic_fetch_add_explicit(&told_rewrite, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu carrier CAPS already complete; downstream feed may start", (unsigned long long)session);
-    nj_pcmhd_sink_ready(session);
+      sink_log("session=%llu carrier CAPS already complete; waiting for segment before feed",
+               (unsigned long long)session);
+    /* Do NOT signal ready here: a segment must follow the carrier CAPS at the renderer. */
+    atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed);
     return PCMHD_PROBE_OK;
   }
 
@@ -910,6 +945,49 @@ static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t sessio
              (unsigned long long)session, kind, direct_ok);
 }
 
+/* The renderer needs a SEGMENT after the carrier CAPS before any data can flow. The upstream
+ * segment arrives too late, so synthesize one right after the carrier CAPS. gst_segment_init()
+ * fills the public fields (rate=1, TIME format, start=position=0, stop=duration=-1) without us
+ * touching any GstSegment offset; gst_event_new_segment() copies it into two separate events. */
+#define PCMHD_SEGMENT_STORAGE_BYTES 128
+static void send_synthetic_segment(GstPad *pad, uint64_t session, int rate) {
+  (void)rate;
+  if (atomic_fetch_add_explicit(&synthetic_segment_sent, 1, memory_order_relaxed) != 0)
+    return;
+  if (!s.segment_init || !s.new_segment || !s.get_peer || !s.send_event)
+    return;
+  unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES];
+  memset(storage, 0, sizeof(storage));
+  s.segment_init((GstSegment *)storage, 3); /* GST_FORMAT_TIME == 3 */
+
+  int peer_ok = 0, renderer_ok = 0;
+  GstEvent *to_peer = s.new_segment((GstSegment *)storage);
+  if (to_peer) {
+    GstPad *peer = s.get_peer(pad);
+    if (peer) {
+      in_src_rewrite = 1;
+      peer_ok = s.send_event(peer, to_peer);
+      in_src_rewrite = 0;
+      s.object_unref(peer);
+    }
+  }
+  if (probe_pad && nj_pcmhd_armed_load() && session == nj_pcmhd_session_load()) {
+    GstEvent *to_renderer = s.new_segment((GstSegment *)storage);
+    if (to_renderer) {
+      in_src_rewrite = 1;
+      renderer_ok = s.send_event(probe_pad, to_renderer);
+      in_src_rewrite = 0;
+    }
+  }
+  atomic_store_explicit(&synthetic_segment_ok, peer_ok && renderer_ok ? 1 : 0,
+                        memory_order_relaxed);
+  if (atomic_fetch_add_explicit(&told_synthetic_segment, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu synthetic segment sent to peer/renderer ok=%d/%d",
+             (unsigned long long)session, peer_ok, renderer_ok);
+  /* Ready is signalled by on_event() when the renderer's sink probe sees a segment after CAPS.
+   * A failed renderer send therefore leaves the feed fail-closed. */
+}
+
 /* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS and sticky events
  * (probe_hook_marshal:<audioresample0:src> asked to drop item). Pushing our replacement here goes
  * through that probe and is discarded. Send copies to the PEER (the downstream sink pad) instead:
@@ -935,8 +1013,11 @@ static int on_resample_event(GstPad *pad, void *info, void *user) {
     return PCMHD_PROBE_OK;
   }
   if (s.event_has_name(event, "GstEventSegment") || s.event_has_name(event, "segment")) {
-    forward_sticky_to_peer(pad, event, session, "segment",
-                           &told_segment_forward, &told_segment_renderer);
+    /* Once our synthetic segment exists, an upstream segment must not re-trigger the chain or
+     * delay the feed. */
+    if (!atomic_load_explicit(&synthetic_segment_sent, memory_order_relaxed))
+      forward_sticky_to_peer(pad, event, session, "segment",
+                             &told_segment_forward, &told_segment_renderer);
     return PCMHD_PROBE_OK;
   }
   if (!s.event_has_name(event, "GstEventCaps"))
@@ -1001,6 +1082,10 @@ static int on_resample_event(GstPad *pad, void *info, void *user) {
   if (atomic_fetch_add_explicit(&told_peer_send, 1, memory_order_relaxed) == 0)
     sink_log("session=%llu audioresample caps via peer rate=%d ok=%d",
              (unsigned long long)session, rate, ok);
+  /* Ordering fix: synthesize a segment immediately after the carrier CAPS. Ready is only
+   * signalled when the sink probe sees a segment after the carrier CAPS. */
+  if (ok)
+    send_synthetic_segment(pad, session, rate);
   return PCMHD_PROBE_OK;
 }
 

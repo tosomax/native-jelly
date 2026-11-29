@@ -727,3 +727,28 @@ gli sticky event prima di qualsiasi buffer. Log una volta per sessione anche per
 `session=N forwarded <tipo> to renderer ok=<0|1>`. Se `probe_pad` manca o la sessione non è corrente
 non viene fatto il secondo invio. La CAPS carrier, le caps di `audio-app-es`, il primer e il deferred
 send restano invariati.
+
+### Aggiornamento alla revisione `dts-pcm-segment-gate`
+
+Stream-start e segment arrivano ora al renderer, ma il log mostrava `carrier CAPS already complete` e
+`primer accepted; continuing feed` **prima** del segment (43 ms dopo): il feed partiva senza che il
+renderer avesse visto un segment successivo alle CAPS carrier, quindi il crash
+`data flow before segment` restava.
+
+Il segnale di prontezza è ora subordinato a un ordine preciso:
+
+- `gst_segment_init` e `gst_event_new_segment` sono simboli obbligatori. Il segmento sintetico è
+  costruito in `unsigned char storage[128]` inizializzato a zero e passato a `gst_segment_init` con
+  `GST_FORMAT_TIME` (3): la funzione pubblica riempie i campi senza che noi tocchiamo offset di
+  `GstSegment`;
+- subito dopo l'invio riuscito della CAPS carrier al peer, `send_synthetic_segment()` crea **due**
+  eventi segmento distinti: uno al peer e uno direttamente a `probe_pad`. Il log once-per-session è
+  `session=N synthetic segment sent to peer/renderer ok=P/R`; se un invio fallisce resta il
+  fail-closed;
+- il probe del sink non chiama più `nj_pcmhd_sink_ready()` sulle CAPS carrier: imposta solo
+  `carrier_caps_seen`. La prontezza scatta quando arriva un evento `segment` con il flag già attivo,
+  loggando `session=N segment received after carrier CAPS; sink ready` una volta;
+- il flag `synthetic_segment_sent` evita di inoltrare di nuovo un segment upstream dopo quello
+  sintetico, così il feed non viene ritardato.
+
+Invariati: primer Rust, caps di `audio-app-es`, deferred send e il resto del percorso CAPS.

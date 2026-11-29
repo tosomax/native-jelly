@@ -348,6 +348,17 @@ check('audio appsrc gets 48 kHz/8ch caps at creation from both factories, video 
       and hook.count('set_audio_appsrc_caps_locked(element, session);') == 2
       and 'test_audio_appsrc_caps_property' in harness
       and 'video_appsrc.caps == 0' in harness)
+check('a synthetic segment after carrier CAPS gates the ready signal',
+      'SYM(segment_init, "gst_segment_init")' in hook
+      and 'SYM(new_segment, "gst_event_new_segment")' in hook
+      and 'static void send_synthetic_segment(GstPad *pad, uint64_t session, int rate)' in hook
+      and 's.segment_init((GstSegment *)storage, 3)' in hook
+      and 's.new_segment((GstSegment *)storage)' in hook
+      and 'synthetic segment sent to peer/renderer ok=%d/%d' in hook
+      and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
+      and 'segment received after carrier CAPS; sink ready' in hook
+      and 'test_synthetic_segment_gates_ready' in harness
+      and 'fake_event_new_segment' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

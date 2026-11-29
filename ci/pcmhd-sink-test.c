@@ -249,6 +249,26 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
 
 /* The nested replacement CAPS carries a GstEventCaps structure, like the real gst_event_new_caps. */
 static GstStructure caps_event_structure = { .name = "GstEventCaps" };
+/* Opaque GstSegment storage: only the public init function is allowed to touch it. */
+static int segment_init_calls;
+static void fake_segment_init(void *segment, unsigned int format) {
+  segment_init_calls++;
+  assert(format == 3); /* GST_FORMAT_TIME */
+  memset(segment, 0, 128);
+}
+static GstStructure segment_structures[2] = {
+  { .name = "GstEventSegment" }, { .name = "GstEventSegment" },
+};
+static GstEvent segment_events[2];
+static int new_segment_calls;
+static GstEvent *fake_event_new_segment(const void *segment) {
+  (void)segment;
+  int slot = new_segment_calls++ % 2;
+  segment_events[slot].structure = &segment_structures[slot];
+  segment_events[slot].caps = 0;
+  return &segment_events[slot];
+}
+
 static GstEvent *fake_event_new_caps(GstCaps *caps) {
   replacement_event.structure = &caps_event_structure;
   replacement_event.caps = caps;
@@ -416,6 +436,8 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_send_event", fake_send_event);
   SYM("gst_pad_get_current_caps", fake_get_current_caps);
   SYM("gst_pad_get_peer", fake_get_peer);
+  SYM("gst_segment_init", fake_segment_init);
+  SYM("gst_event_new_segment", fake_event_new_segment);
   SYM("gst_event_copy", fake_event_copy);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
@@ -504,6 +526,9 @@ static void reset(void) {
   peer_missing = 0;
   get_peer_calls = 0;
   copy_calls = 0;
+  segment_init_calls = 0;
+  new_segment_calls = 0;
+  memset(segment_events, 0, sizeof(segment_events));
   send_to_peer_calls = 0;
   send_to_probe_calls = 0;
   reset_counters_locked();
@@ -739,7 +764,7 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   GstStructure complete;
   base_caps(&complete, 1);
   expect_caps(PCMHD_PROBE_OK, &complete, "complete carrier bypass");
-  assert(send_calls == 0 && ready_calls == 1 && refused_calls == 0);
+  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 0); /* ready waits for a segment */
   /* libpf/queue strips channel-mask on this firmware: mask=0 is still a complete carrier because
    * channels=8 is authoritative. */
   complete.channel_mask = 0;
@@ -863,7 +888,7 @@ static void test_multi_ch_is_set_on_caps_not_at_creation(void) {
     assert(strstr(hook_log_blob, "session=1 pcm-multi-ch before=0"));
     assert(strstr(hook_log_blob, "session=1 caps parent=lgaudiorender0"));
     assert(count_needles(hook_log_blob, "caps parent=") == 1);
-    assert(element.property == 1 && ready_calls == 1 && refused_calls == 0 && send_calls == 0);
+    assert(element.property == 1 && ready_calls == 0 && refused_calls == 0 && send_calls == 0);
     assert(element.refs == 0); /* the parent reference from get_parent was released */
 
     /* A second CAPS in the same session sees before=1 and must NOT repeat the parent line. */
@@ -1118,6 +1143,37 @@ static void test_audio_appsrc_caps_property(void) {
   assert(audio_appsrc.caps == 0);
 }
 
+static void test_synthetic_segment_gates_ready(void) {
+  GstStructure st;
+  reset();
+  property_ready_on_caps = 1;
+  install_sink_and_resample_for_test();
+
+  /* CAPS carrier alone must not start the feed. */
+  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(ready_calls == 0 && strstr(hook_log_blob, "carrier CAPS already complete"));
+  assert(!strstr(hook_log_blob, "sink ready"));
+
+  /* A non-carrier CAPS on audioresample sends the carrier to the peer and synthesizes a segment
+   * to both the peer and the renderer; the renderer then signals ready. */
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(segment_init_calls == 1 && new_segment_calls == 2);
+  assert(send_to_peer_calls >= 2 && send_to_probe_calls >= 1);
+  assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=1/1"));
+  assert(ready_calls == 1);
+  assert(strstr(hook_log_blob, "segment received after carrier CAPS; sink ready"));
+
+  /* The later upstream segment is not forwarded again and does not duplicate ready/log. */
+  base_caps(&st, 0);
+  assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
+  assert(segment_init_calls == 1 && new_segment_calls == 2 && ready_calls == 1);
+  assert(count_needles(hook_log_blob, "synthetic segment sent") == 1);
+  assert(count_needles(hook_log_blob, "segment received after carrier CAPS") == 1);
+  nj_pcmhd_disarm();
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -1131,6 +1187,7 @@ int main(void) {
   test_structure_name_classification_and_log();
   test_audioresample_caps_via_peer();
   test_audio_appsrc_caps_property();
+  test_synthetic_segment_gates_ready();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

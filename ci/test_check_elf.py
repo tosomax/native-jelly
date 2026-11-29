@@ -651,6 +651,41 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn('assert(video_appsrc.caps == 0 && audio_appsrc.caps == 0)', harness)
         self.assertIn('count_needles(hook_log_blob, "audio-app-es caps set:") == 1', harness)
 
+    def test_synthetic_segment_gates_sink_ready(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        self.assertIn("typedef struct GstSegment GstSegment;", hook)
+        self.assertIn("typedef void (*segment_init_fn)(GstSegment *, unsigned int);", hook)
+        self.assertIn("typedef GstEvent *(*event_new_segment_fn)(const GstSegment *);", hook)
+        self.assertIn('SYM(segment_init, "gst_segment_init")', hook)
+        self.assertIn('SYM(new_segment, "gst_event_new_segment")', hook)
+        self.assertIn("static void send_synthetic_segment(GstPad *pad, uint64_t session, int rate)", hook)
+        body_start = hook.index("static void send_synthetic_segment(")
+        body_end = hook.index("/* audioresample src pad:", body_start)
+        body = hook[body_start:body_end]
+        self.assertIn("unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES];", body)
+        self.assertIn("s.segment_init((GstSegment *)storage, 3)", body)  # GST_FORMAT_TIME
+        self.assertIn("s.new_segment((GstSegment *)storage)", body)
+        self.assertIn("peer_ok = s.send_event(peer, to_peer);", body)
+        self.assertIn("s.send_event(probe_pad, to_renderer)", body)
+        self.assertIn("synthetic segment sent to peer/renderer ok=%d/%d", body)
+        self.assertIn("synthetic_segment_sent", body)
+        sink_start = hook.index("static int on_event(")
+        sink_end = hook.index("/* libpf's probe on audioresample0:src", sink_start)
+        sink = hook[sink_start:sink_end]
+        self.assertIn("atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)", sink)
+        self.assertIn("atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed)", sink)
+        self.assertIn("segment received after carrier CAPS; sink ready", sink)
+        self.assertNotIn("nj_pcmhd_sink_ready(session);", sink[sink.index("if (state == 2)"):])
+        resample = hook[hook.index("static int on_resample_event("):]
+        self.assertIn("if (ok)\n    send_synthetic_segment(pad, session, rate);", resample)
+        self.assertIn("if (!atomic_load_explicit(&synthetic_segment_sent, memory_order_relaxed))", resample)
+        self.assertIn("test_synthetic_segment_gates_ready", harness)
+        self.assertIn("static void fake_segment_init(void *segment, unsigned int format)", harness)
+        self.assertIn("static GstEvent *fake_event_new_segment(const void *segment)", harness)
+        self.assertIn('assert(ready_calls == 0 && strstr(hook_log_blob, "carrier CAPS already complete"))', harness)
+        self.assertIn('assert(ready_calls == 1)', harness)
+
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
         self.assertIn('nj_base::devtrig::read("pcmhd-timeout")', carrier)
