@@ -408,6 +408,8 @@ check('probeclean trigger gates every private GstPad/GHook offset read',
       and 'fake_probeclean_trigger' in harness)
 check('probeclean uses the TV 1.24.0.0 DWARF layout with runtime validation',
       re.search(r'#define PCMHD_PAD_OFF_PROBES 104u\b', hook) is not None
+      and 'const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES' in hook
+      and 'probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES)' not in hook
       and re.search(r'#define PCMHD_PAD_OFF_NUM_PROBES 272u\b', hook) is not None
       and re.search(r'#define PCMHD_HOOK_OFF_HOOK_ID 16u\b', hook) is not None
       and re.search(r'#define PCMHD_HOOK_OFF_FLAGS 20u\b', hook) is not None

@@ -771,12 +771,14 @@ class PcmhdSourceContractTests(unittest.TestCase):
         ):
             self.assertIn(f"#define {define} {value}", hook)
         self.assertIn("static int neutralize_renderer_probes(GstPad *pad, uint64_t session)", hook)
+        self.assertIn("const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES", hook)
+        self.assertNotIn("probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES)", hook)
         self.assertIn("static int (*renderer_probe_neutralize)(GstPad *, uint64_t)",
                       hook)
         # Runtime validation before any private read, and a bounded/cycle-checked walk.
         for needle in ("num_probes < 1u", "num_probes > PCMHD_MAX_PROBES",
                        "hook_size < PCMHD_HOOK_SIZE_MIN", "hook_size > PCMHD_HOOK_SIZE_MAX",
-                       "is_setup != 1u", "probeclean_aligned(hook_list)",
+                       "is_setup != 1u", "probeclean_aligned(list)",
                        "probe list cycle", "walked >= num_probes", "walked != num_probes",
                        "hook func/id/next invalid", "sizeof(void *) != 4u"):
             self.assertIn(needle, hook, f"missing layout guard: {needle}")

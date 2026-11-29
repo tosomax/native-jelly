@@ -83,7 +83,7 @@ extern void nj_pcmhd_hooks_log(const char *message);
 /* GHook/GstPad layout from the REAL DWARF of libgstreamer 1.24.0.0 on the television (32-bit ARM).
  * These offsets are NOT portable and are never used unless the trigger above is present. Every
  * read is gated by the runtime validation in neutralize_renderer_probes(). */
-#define PCMHD_PAD_OFF_PROBES 104u         /* GstPad.probes: GHookList* */
+#define PCMHD_PAD_OFF_PROBES 104u         /* GstPad.probes: embedded GHookList */
 #define PCMHD_PAD_OFF_NUM_PROBES 272u     /* GstPad.num_probes: guint */
 #define PCMHD_HOOK_LIST_OFF_HOOK_SIZE 4u  /* GHookList.hook_size: guint16 */
 #define PCMHD_HOOK_LIST_OFF_IS_SETUP 6u   /* GHookList.is_setup: guint8 */
@@ -569,13 +569,12 @@ static int neutralize_renderer_probes(GstPad *pad, uint64_t session) {
   }
   const unsigned char *pad_bytes = (const unsigned char *)pad;
   uint32_t num_probes = probeclean_u32(pad_bytes + PCMHD_PAD_OFF_NUM_PROBES);
-  void *hook_list = probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES);
+  const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES; /* embedded, not a pointer */
   if (num_probes < 1u || num_probes > PCMHD_MAX_PROBES)
     { bad = "num_probes out of range"; goto invalid; }
-  if (!hook_list || !probeclean_aligned(hook_list))
-    { bad = "probes pointer null/misaligned"; goto invalid; }
+  if (!probeclean_aligned(list))
+    { bad = "embedded probes list misaligned"; goto invalid; }
 
-  const unsigned char *list = (const unsigned char *)hook_list;
   uint16_t hook_size = probeclean_u16(list + PCMHD_HOOK_LIST_OFF_HOOK_SIZE);
   uint8_t is_setup = list[PCMHD_HOOK_LIST_OFF_IS_SETUP];
   void *hook = probeclean_ptr(list + PCMHD_HOOK_LIST_OFF_HOOKS);

@@ -840,7 +840,7 @@ header upstream:
 
 | struct | campo | offset | nota |
 |---|---|---|---|
-| `_GstPad` (size 304) | `probes` (`GHookList*`) | 104 | lista probe del pad |
+| `_GstPad` (size 304) | `probes` (`GHookList` incorporata) | 104 | lista probe del pad |
 | `_GstPad` | `num_probes` (`guint`) | 272 | 1..64 |
 | `_GHookList` (size 28) | `hook_size` (`guint16`) | 4 | 32..512 |
 | `_GHookList` | `is_setup` (`guint8`) | 6 | deve essere 1 |
