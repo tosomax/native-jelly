@@ -674,8 +674,8 @@ static void test_sink_refuses_non_carrier_without_sending_an_event(void) {
   send_result = 0; /* irrelevant: the sink must not call send_event at all */
   GstStructure st;
   base_caps(&st, 0);
-  expect_caps(PCMHD_PROBE_OK, &st, "non-carrier CAPS refused without re-entrant send");
-  assert(send_calls == 0 && refused_calls == 1 && ready_calls == 0 && armed == 0);
+  expect_caps(PCMHD_PROBE_OK, &st, "non-carrier CAPS schedules the deferred send, never a re-entrant one");
+  assert(send_calls == 0 && refused_calls == 0 && ready_calls == 0 && armed == 1);
   nj_pcmhd_disarm();
 }
 
