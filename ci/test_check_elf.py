@@ -530,7 +530,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("s.object_ref(pad);", hook)
         sink_start = hook.index("static int on_event(")
         self.assertNotIn("s.send_event", hook[sink_start:start])
-        self.assertIn("struct deferred_caps *d = calloc(1, sizeof(*d));", hook[sink_start:start])
+        self.assertIn("schedule_deferred_caps(pad, caps, session);", hook[sink_start:start])
         self.assertIn("nj_pcmhd_sink_ready(session);", hook[sink_start:start])
         # Rewritten CAPS keeps the negotiated rate and adds the carrier fields.
         self.assertIn("rate == 44100 || rate == 48000 || rate == 192000", hook)

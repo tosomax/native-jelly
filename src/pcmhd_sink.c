@@ -110,6 +110,7 @@ typedef int (*structure_get_boolean_fn)(const GstStructure *, const char *, int 
 typedef void (*mini_object_unref_fn)(void *);
 typedef void (*object_unref_fn)(void *);
 typedef void *(*object_ref_fn)(void *);
+typedef GstCaps *(*get_current_caps_fn)(GstPad *);
 typedef void (*g_object_set_fn)(void *, const char *, ...);
 typedef void (*g_object_get_fn)(void *, const char *, ...);
 
@@ -143,6 +144,7 @@ struct syms {
   mini_object_unref_fn mini_object_unref;
   object_unref_fn object_unref;
   object_ref_fn object_ref;
+  get_current_caps_fn get_current_caps;
   g_object_set_fn g_object_set;
   g_object_get_fn g_object_get;
 };
@@ -518,6 +520,7 @@ static int resolve_probe_locked(void) {
   SYM(mini_object_unref, "gst_mini_object_unref");
   SYM(object_unref, "gst_object_unref");
   SYM(object_ref, "gst_object_ref");
+  SYM(get_current_caps, "gst_pad_get_current_caps");
 #undef SYM
   /* gst_pad_get_parent is PUBLIC API but a macro in GStreamer 1.x:
    *   #define gst_pad_get_parent(pad) gst_object_get_parent (GST_OBJECT_CAST (pad))
@@ -735,6 +738,38 @@ static int verify_multi_ch_on_caps_locked(GstPad *pad, uint64_t session) {
   return value == 1;
 }
 
+/* One deferred carrier CAPS per installation. Called from the CAPS probe and, to cover the race
+ * where the CAPS were pushed before the probe was installed, from install_locked() when the pad's
+ * current caps are already our PCM shape. */
+static void schedule_deferred_caps(GstPad *pad, GstCaps *caps, uint64_t session) {
+  if (!deferred_enabled || !caps)
+    return;
+  GstStructure *st = s.caps_get_structure(caps, 0);
+  int rate = 0;
+  uint64_t mask = 0;
+  if (!st || !s.structure_get_int(st, "rate", &rate))
+    return;
+  s.structure_get_uint64(st, "channel-mask", &mask);
+  if (atomic_exchange_explicit(&deferred_pending, 1, memory_order_relaxed) != 0)
+    return;
+  struct deferred_caps *d = calloc(1, sizeof(*d));
+  if (!d)
+    return;
+  d->pad = pad;
+  s.object_ref(pad);
+  d->rate = rate;
+  d->mask = mask;
+  d->session = session;
+  pthread_t th;
+  if (pthread_create(&th, 0, deferred_caps_thread, d) == 0)
+    pthread_detach(th);
+  else {
+    s.object_unref(pad);
+    free(d);
+    atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
+  }
+}
+
 static int on_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
   GstEvent *event = 0;
@@ -797,31 +832,7 @@ static int on_event(GstPad *pad, void *info, void *user) {
 
   /* Let the original PCM CAPS through and send the carrier CAPS from a separate thread: the
    * in-probe send_event re-enters this pad and the TV aborts with SIGABRT. */
-  if (deferred_enabled && atomic_exchange_explicit(&deferred_pending, 1, memory_order_relaxed) == 0) {
-    struct deferred_caps *d = calloc(1, sizeof(*d));
-    if (d) {
-      GstCaps *incoming = caps;
-      GstStructure *in = s.caps_get_structure(incoming, 0);
-      int r = 0;
-      uint64_t m = 0;
-      if (in) {
-        s.structure_get_int(in, "rate", &r);
-        s.structure_get_uint64(in, "channel-mask", &m);
-      }
-      d->pad = pad;
-      s.object_ref(pad); /* held until the thread finishes */
-      d->rate = r;
-      d->mask = m;
-      d->session = session;
-      pthread_t th;
-      if (pthread_create(&th, 0, deferred_caps_thread, d) == 0)
-        pthread_detach(th);
-      else {
-        s.object_unref(pad);
-        free(d);
-      }
-    }
-  }
+  schedule_deferred_caps(pad, caps, session);
   return PCMHD_PROBE_OK;
 }
 
@@ -917,6 +928,20 @@ static void install_locked(GstElement *sink, uint64_t session) {
            (unsigned long long)session, probe_id);
   sink_log("session=%llu probe installed at %llums",
            (unsigned long long)session, (unsigned long long)probe_installed_ms);
+  /* The pipeline may have pushed its CAPS before this probe existed (measured on the TV). Read the
+   * pad's current caps and start the deferred delivery now instead of waiting for an event that
+   * will never come. */
+  if (s.get_current_caps) {
+    GstCaps *now = s.get_current_caps(pad);
+    if (now) {
+      if (is_our_pcm(now) == 1) {
+        sink_log("session=%llu CAPS already current before the probe; scheduling carrier",
+                 (unsigned long long)session);
+        schedule_deferred_caps(pad, now, session);
+      }
+      s.mini_object_unref(now);
+    }
+  }
 }
 
 /* Called by Rust whenever a playback starts or stops. Removes the hook and drops the pad reference

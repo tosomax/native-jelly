@@ -218,6 +218,9 @@ static int fake_pad_push_event(GstPad *pad, GstEvent *event) {
   return push_result;
 }
 
+/* No pad has current caps in the harness unless a test asks for them. */
+static GstCaps *fake_get_current_caps(GstPad *pad) { (void)pad; return 0; }
+
 static int fake_send_event(GstPad *pad, GstEvent *event) {
   send_calls++;
   last_sent = event;
@@ -361,6 +364,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_add_probe", fake_add_probe);
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
+  SYM("gst_pad_get_current_caps", fake_get_current_caps);
   SYM("gst_pad_push_event", fake_pad_push_event);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
