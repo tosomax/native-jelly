@@ -752,3 +752,29 @@ Il segnale di prontezza è ora subordinato a un ordine preciso:
   sintetico, così il feed non viene ritardato.
 
 Invariati: primer Rust, caps di `audio-app-es`, deferred send e il resto del percorso CAPS.
+
+### Aggiornamento alla revisione `dts-pcm-libpf-probe` (correzione prima della build)
+
+Il log GStreamer ha mostrato che anche le copie inviate direttamente a `lgaudiorender0:sink`
+finiscono in `probe_hook_marshal ... asked to drop item`: `gst_pad_send_event=1` significa solo
+"nessun errore", non "evento consumato dal renderer". La probe droppante è di **libpf**, non del
+plugin LG (`gst-inspect` del plugin non mostra probe).
+
+Due correzioni:
+
+1. **Interposizione di `gst_pad_add_probe`**: esportata solo con `PCMHD_HOOK`. Quando il carrier è
+   armato e la chiamata riguarda esattamente `probe_pad` con maschera `0x40`
+   (EVENT_DOWNSTREAM, la stessa usata da libpf), la probe di libpf non viene installata: log once
+   `session=N suppressed libpf renderer event probe mask=0x40 callback=%p`. Ogni altra chiamata è
+   inoltrata alla vera funzione risolta con `RTLD_NEXT`, senza ricorsione: le nostre probe usano la
+   funzione reale e non si auto-sopprimono.
+2. **Ordine sticky → CAPS**: il segmento sintetico viene ora inviato **prima** della CAPS carrier
+   (prima al renderer, poi al peer); se uno dei due invii fallisce, non viene inviata la CAPS e il
+   fail-closed scatta con evento originale preservato. Lo storage opaco del segmento è
+   `_Alignas(8) unsigned char[128]` (contiene `guint64`), zero-init e `gst_segment_init(..., TIME)`.
+
+Il ready non richiede più un segment dopo le CAPS: scatta quando sono presenti tutti e quattro i
+fatti — `renderer_probe_suppressed`, `sink_segment_seen`, `carrier_caps_seen`,
+`synthetic_segment_ok` — valutati su entrambi gli eventi. Log once:
+`session=N stream-start/segment/carrier CAPS ready; feed may start`. Il segment upstream non viene
+rinoltrato dopo quello sintetico. Primer, caps di `audio-app-es` e deferred send invariati.

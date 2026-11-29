@@ -351,14 +351,30 @@ check('audio appsrc gets 48 kHz/8ch caps at creation from both factories, video 
 check('a synthetic segment after carrier CAPS gates the ready signal',
       'SYM(segment_init, "gst_segment_init")' in hook
       and 'SYM(new_segment, "gst_event_new_segment")' in hook
-      and 'static void send_synthetic_segment(GstPad *pad, uint64_t session, int rate)' in hook
+      and 'static int send_synthetic_segment(GstPad *pad, uint64_t session, int rate)' in hook
+      and '_Alignas(8) unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES]' in hook
       and 's.segment_init((GstSegment *)storage, 3)' in hook
       and 's.new_segment((GstSegment *)storage)' in hook
+      and 's.send_event(probe_pad, to_renderer)' in hook
+      and hook.index('s.send_event(probe_pad, to_renderer)') < hook.index('s.send_event(peer, to_peer)')
+      and 'synthetic segment not delivered; carrier CAPS not sent' in hook
+      and hook.index('send_synthetic_segment(pad, session, rate)')
+          < hook.index('s.caps_from_string(text)', hook.index('if (!send_synthetic_segment'))
       and 'synthetic segment sent to peer/renderer ok=%d/%d' in hook
       and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
-      and 'segment received after carrier CAPS; sink ready' in hook
+      and 'atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)' in hook
+      and 'stream-start/segment/carrier CAPS ready; feed may start' in hook
       and 'test_synthetic_segment_gates_ready' in harness
       and 'fake_event_new_segment' in harness)
+check('libpf renderer event probe is suppressed, all other add_probe calls forwarded',
+      'unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,' in hook
+      and 'pad == probe_pad && type == 0x40' in hook
+      and 'suppressed libpf renderer event probe mask=0x40 callback=%p' in hook
+      and 'dlsym(RTLD_NEXT, "gst_pad_add_probe")' in hook
+      and 'return real(pad, type, callback, user_data, destroy_data);' in hook
+      and 'static _Atomic unsigned renderer_probe_suppressed;' in hook
+      and '-Wl,--export-dynamic-symbol=gst_pad_add_probe' in makefile
+      and 'test_libpf_renderer_probe_suppression' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

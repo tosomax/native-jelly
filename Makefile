@@ -910,9 +910,11 @@ SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=ioctl
 # run 46157912726. Use a real conditional so the flag's comma stays literal. The `filter` test
 # keeps the same "1 is among the words" semantics as PCMHD_SRC above. libpf may create audiosink
 # through factory_create instead (see the 2026-11-28 callsite analysis), so both are exported.
+# libpf installs its own event probe on the renderer sink pad; suppress it in dev builds only.
 ifneq ($(filter 1,$(PCMHD_HOOK)),)
 SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_make
 SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_create
+SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_pad_add_probe
 endif
 # --gc-sections: this link is gcc's, not rustc's. rustc passes --gc-sections itself when IT links an
 # executable (which is why pkg/nativejelly-storage above never needed the flag), but here the Rust

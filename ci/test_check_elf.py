@@ -190,18 +190,21 @@ class ElfGateTests(unittest.TestCase):
     def test_the_pcm_carrier_hook_is_feature_aware(self):
         make = f"3: 00000020 64 FUNC GLOBAL DEFAULT 1 {PCMHD_MAKE}\n"
         create = f"4: 00000030 64 FUNC GLOBAL DEFAULT 1 {PCMHD_CREATE}\n"
+        add_probe = "5: 00000040 64 FUNC GLOBAL DEFAULT 1 gst_pad_add_probe\n"
         spec = defaults()
-        spec["readelf:--dyn-syms"]["output"] += make + create
+        spec["readelf:--dyn-syms"]["output"] += make + create + add_probe
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"devtriggers: {PCMHD_MAKE} hook exported", result.stdout)
         self.assertIn(f"devtriggers: {PCMHD_CREATE} hook exported", result.stdout)
+        self.assertIn("devtriggers: gst_pad_add_probe hook exported", result.stdout)
 
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "0"})
         self.assertNotEqual(result.returncode, 0, "a release artifact must not carry the hooks")
         self.assertIn("non-devtriggers build must not define/import", result.stdout)
 
         spec = defaults()
+        spec["readelf:--dyn-syms"]["output"] += add_probe
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "a devtriggers artifact must export both hooks")
         self.assertIn("not present exactly once", result.stdout)
@@ -210,14 +213,14 @@ class ElfGateTests(unittest.TestCase):
         for missing, present in [("make", create), ("create", make)]:
             with self.subTest(missing=missing):
                 spec = defaults()
-                spec["readelf:--dyn-syms"]["output"] += present
+                spec["readelf:--dyn-syms"]["output"] += present + add_probe
                 result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
                 self.assertNotEqual(result.returncode, 0, "the other interposer was not required")
                 self.assertIn("not present exactly once", result.stdout)
 
         spec = defaults()
         spec["readelf:--dyn-syms"]["output"] += (
-            f"3: 00000020 64 FUNC GLOBAL DEFAULT UND {PCMHD_MAKE}\n" + create
+            f"3: 00000020 64 FUNC GLOBAL DEFAULT UND {PCMHD_MAKE}\n" + create + add_probe
         )
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "an import is not an interposer")
@@ -225,7 +228,7 @@ class ElfGateTests(unittest.TestCase):
 
         spec = defaults()
         spec["readelf:--dyn-syms"]["output"] += (
-            make + f"4: 00000030 64 FUNC GLOBAL DEFAULT UND {PCMHD_CREATE}\n"
+            make + f"4: 00000030 64 FUNC GLOBAL DEFAULT UND {PCMHD_CREATE}\n" + add_probe
         )
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "an imported create is not an interposer")
@@ -324,6 +327,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         # Both factory symbols are resolved only by the interposers; the harness supplies its own
         # fake real functions for them, outside the SYM() probe-symbol table. gst_pad_get_parent is
         # likewise handled by a direct if() so the harness can make it absent (macro case).
+        # gst_pad_add_probe is faked through a direct handle check in __wrap_dlsym (RTLD_NEXT).
+        fakes.add("gst_pad_add_probe")
         self.assertEqual(resolved - {PCMHD_MAKE, PCMHD_CREATE, "gst_pad_get_parent"}, fakes)
         self.assertFalse(fakes - resolved)
         self.assertNotIn("g_type_instance_get_class", resolved)
@@ -548,7 +553,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         sink_start = hook.index("static int on_event(")
         self.assertNotIn("s.send_event", hook[sink_start:hook.index("/* libpf's probe on audioresample0:src")])
         self.assertIn("schedule_deferred_caps(pad, caps, session);", hook[sink_start:start])
-        self.assertIn("nj_pcmhd_sink_ready(session);", hook[sink_start:start])
+        self.assertIn("nj_pcmhd_sink_ready(session);", hook)
         # Rewritten CAPS keeps the negotiated rate and adds the carrier fields.
         self.assertIn("rate == 44100 || rate == 48000 || rate == 192000", hook)
         self.assertIn("rate=(int)%d", hook)
@@ -659,32 +664,61 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("typedef GstEvent *(*event_new_segment_fn)(const GstSegment *);", hook)
         self.assertIn('SYM(segment_init, "gst_segment_init")', hook)
         self.assertIn('SYM(new_segment, "gst_event_new_segment")', hook)
-        self.assertIn("static void send_synthetic_segment(GstPad *pad, uint64_t session, int rate)", hook)
-        body_start = hook.index("static void send_synthetic_segment(")
+        self.assertIn("static int send_synthetic_segment(GstPad *pad, uint64_t session, int rate)", hook)
+        body_start = hook.index("static int send_synthetic_segment(")
         body_end = hook.index("/* audioresample src pad:", body_start)
         body = hook[body_start:body_end]
-        self.assertIn("unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES];", body)
+        self.assertIn("_Alignas(8) unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES];", body)
         self.assertIn("s.segment_init((GstSegment *)storage, 3)", body)  # GST_FORMAT_TIME
         self.assertIn("s.new_segment((GstSegment *)storage)", body)
         self.assertIn("peer_ok = s.send_event(peer, to_peer);", body)
         self.assertIn("s.send_event(probe_pad, to_renderer)", body)
+        self.assertLess(body.index("s.send_event(probe_pad, to_renderer)"),
+                        body.index("s.send_event(peer, to_peer)"))
         self.assertIn("synthetic segment sent to peer/renderer ok=%d/%d", body)
         self.assertIn("synthetic_segment_sent", body)
         sink_start = hook.index("static int on_event(")
         sink_end = hook.index("/* libpf's probe on audioresample0:src", sink_start)
         sink = hook[sink_start:sink_end]
         self.assertIn("atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)", sink)
-        self.assertIn("atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed)", sink)
-        self.assertIn("segment received after carrier CAPS; sink ready", sink)
+        self.assertIn("atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)", sink)
+        ready_helper = hook[hook.index("static void maybe_signal_ready("):sink_start]
+        for flag in ("renderer_probe_suppressed", "sink_segment_seen",
+                     "carrier_caps_seen", "synthetic_segment_ok"):
+            self.assertIn(f"atomic_load_explicit(&{flag}, memory_order_relaxed)", ready_helper)
+        self.assertIn("stream-start/segment/carrier CAPS ready; feed may start", ready_helper)
         self.assertNotIn("nj_pcmhd_sink_ready(session);", sink[sink.index("if (state == 2)"):])
         resample = hook[hook.index("static int on_resample_event("):]
-        self.assertIn("if (ok)\n    send_synthetic_segment(pad, session, rate);", resample)
+        self.assertIn("if (!send_synthetic_segment(pad, session, rate))", resample)
+        self.assertLess(resample.index("send_synthetic_segment(pad, session, rate)"),
+                        resample.index("s.caps_from_string(text)"))
+        self.assertIn("synthetic segment not delivered; carrier CAPS not sent", resample)
         self.assertIn("if (!atomic_load_explicit(&synthetic_segment_sent, memory_order_relaxed))", resample)
         self.assertIn("test_synthetic_segment_gates_ready", harness)
         self.assertIn("static void fake_segment_init(void *segment, unsigned int format)", harness)
         self.assertIn("static GstEvent *fake_event_new_segment(const void *segment)", harness)
-        self.assertIn('assert(ready_calls == 0 && strstr(hook_log_blob, "carrier CAPS already complete"))', harness)
+        self.assertIn('assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0)', harness)
+        self.assertIn('assert(ready_calls == 0)', harness)
         self.assertIn('assert(ready_calls == 1)', harness)
+        self.assertIn('stream-start/segment/carrier CAPS ready; feed may start', harness)
+
+    def test_libpf_renderer_event_probe_is_suppressed(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,", hook)
+        self.assertIn('dlsym(RTLD_NEXT, "gst_pad_add_probe")', hook)
+        self.assertIn("static add_probe_fn real_add_probe(void)", hook)
+        self.assertIn("pad == probe_pad && type == 0x40", hook)
+        self.assertIn("suppressed libpf renderer event probe mask=0x40 callback=%p", hook)
+        self.assertIn("return real(pad, type, callback, user_data, destroy_data);", hook)
+        self.assertIn("static _Atomic unsigned renderer_probe_suppressed;", hook)
+        self.assertIn("-Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
+        self.assertIn("test_libpf_renderer_probe_suppression", harness)
+        self.assertIn("static unsigned long fake_real_add_probe(", harness)
+        self.assertIn("handle == (void *)-1 ? (void *)fake_real_add_probe", harness)
+        self.assertIn("gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0", harness)
+        self.assertIn("last_real_add_probe_mask == 0x200", harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
@@ -715,6 +749,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("ifneq ($(filter 1,$(PCMHD_HOOK)),)", makefile)
         self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_make", makefile)
         self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_create", makefile)
+        self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
         feed = (ROOT / "rust-modules/src/ff.rs").read_text()
         self.assertIn("timing.supported()", carrier)
@@ -739,7 +774,8 @@ class PcmhdLdflagExpansionTests(unittest.TestCase):
     """
 
     FLAGS = ["-Wl,--export-dynamic-symbol=gst_element_factory_make",
-             "-Wl,--export-dynamic-symbol=gst_element_factory_create"]
+             "-Wl,--export-dynamic-symbol=gst_element_factory_create",
+             "-Wl,--export-dynamic-symbol=gst_pad_add_probe"]
 
     @staticmethod
     def _split_args(text):

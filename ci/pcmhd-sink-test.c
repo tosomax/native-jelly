@@ -214,6 +214,26 @@ static unsigned long fake_add_probe(GstPad *pad, unsigned int mask, int (*callba
   return pad->id;
 }
 
+/* The REAL gst_pad_add_probe the interposer forwards to, distinct from the fake our hook uses. */
+static unsigned long real_add_probe_calls;
+static GstPad *last_real_add_probe_pad;
+static unsigned int last_real_add_probe_mask;
+static int (*last_real_add_probe_callback)(GstPad *, void *, void *);
+static unsigned long fake_real_add_probe(GstPad *pad, unsigned int mask,
+                                         int (*callback)(GstPad *, void *, void *),
+                                         void *user, void (*destroy)(void *)) {
+  (void)destroy;
+  real_add_probe_calls++;
+  last_real_add_probe_pad = pad;
+  last_real_add_probe_mask = mask;
+  last_real_add_probe_callback = callback;
+  pad->probes++;
+  pad->id = 5000 + real_add_probe_calls;
+  pad->callback = callback;
+  pad->user = user;
+  return pad->id;
+}
+
 static void fake_remove_probe(GstPad *pad, unsigned long id) {
   assert(id == pad->id);
   if (pad->probes > 0)
@@ -431,7 +451,10 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_element_get_static_pad", fake_get_static_pad);
   if (!strcmp(name, "gst_pad_get_parent")) return pad_get_parent_missing ? 0 : (void *)fake_pad_get_parent;
   SYM("gst_object_get_parent", fake_pad_get_parent);
-  SYM("gst_pad_add_probe", fake_add_probe);
+  /* RTLD_NEXT (glibc: (void *) -1) resolves the REAL function for our interposer; a dlsym on the
+   * gstreamer handle resolves the fake used by our own probe installation. */
+  if (!strcmp(name, "gst_pad_add_probe"))
+    return handle == (void *)-1 ? (void *)fake_real_add_probe : (void *)fake_add_probe;
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
   SYM("gst_pad_get_current_caps", fake_get_current_caps);
@@ -508,6 +531,10 @@ static void reset(void) {
   appsrc_video_next = 0;
   make_calls_create = 0;
   add_probe_calls = 0;
+  real_add_probe_calls = 0;
+  last_real_add_probe_pad = 0;
+  last_real_add_probe_mask = 0;
+  last_real_add_probe_callback = 0;
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
   last_caps_string[0] = 0;
@@ -1143,34 +1170,67 @@ static void test_audio_appsrc_caps_property(void) {
   assert(audio_appsrc.caps == 0);
 }
 
+static int libpf_probe_cb(GstPad *pad, void *info, void *user) {
+  (void)pad; (void)info; (void)user;
+  return 0;
+}
+
+static void test_libpf_renderer_probe_suppression(void) {
+  reset();
+  install_for_test();
+  assert(real_add_probe_calls == 0); /* our own probe used the real-function fake, not the export */
+
+  /* libpf's EVENT_DOWNSTREAM probe on our renderer pad is suppressed exactly once. */
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
+  assert(real_add_probe_calls == 0);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  assert(strstr(hook_log_blob, "suppressed libpf renderer event probe mask=0x40 callback="));
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
+  assert(count_needles(hook_log_blob, "suppressed libpf renderer event probe") == 1);
+
+  /* Another pad or another mask is forwarded to the real function. */
+  assert(gst_pad_add_probe(&audio_queue_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+  assert(real_add_probe_calls == 1 && last_real_add_probe_pad == &audio_queue_pad);
+  assert(gst_pad_add_probe(probe_pad, 0x200, libpf_probe_cb, 0, 0) != 0);
+  assert(real_add_probe_calls == 2 && last_real_add_probe_mask == 0x200);
+  assert(last_real_add_probe_callback == libpf_probe_cb);
+
+  /* Once disarmed, even the same pad/mask is forwarded (no suppression outside the session). */
+  nj_pcmhd_disarm();
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+  assert(real_add_probe_calls == 3);
+}
+
 static void test_synthetic_segment_gates_ready(void) {
   GstStructure st;
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
+  /* The four ready facts: libpf renderer probe suppressed, synthetic segment delivered, and the
+   * renderer has seen both a segment and carrier CAPS. Order is segment -> CAPS. */
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
 
-  /* CAPS carrier alone must not start the feed. */
-  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(ready_calls == 0 && strstr(hook_log_blob, "carrier CAPS already complete"));
-  assert(!strstr(hook_log_blob, "sink ready"));
-
-  /* A non-carrier CAPS on audioresample sends the carrier to the peer and synthesizes a segment
-   * to both the peer and the renderer; the renderer then signals ready. */
   base_caps(&st, 0);
   st.rate = 48000;
   assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(segment_init_calls == 1 && new_segment_calls == 2);
-  assert(send_to_peer_calls >= 2 && send_to_probe_calls >= 1);
+  assert(send_to_probe_calls >= 1 && send_to_peer_calls >= 2);
   assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=1/1"));
+  /* The synthetic segment reached the renderer first, but CAPS have not: no feed yet. */
+  assert(ready_calls == 0);
+
+  /* Now the renderer sees carrier CAPS: every fact is present, ready fires once. */
+  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
   assert(ready_calls == 1);
-  assert(strstr(hook_log_blob, "segment received after carrier CAPS; sink ready"));
+  assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
 
   /* The later upstream segment is not forwarded again and does not duplicate ready/log. */
   base_caps(&st, 0);
   assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
   assert(segment_init_calls == 1 && new_segment_calls == 2 && ready_calls == 1);
   assert(count_needles(hook_log_blob, "synthetic segment sent") == 1);
-  assert(count_needles(hook_log_blob, "segment received after carrier CAPS") == 1);
+  assert(count_needles(hook_log_blob, "stream-start/segment/carrier CAPS ready") == 1);
   nj_pcmhd_disarm();
 }
 
@@ -1188,6 +1248,7 @@ int main(void) {
   test_audioresample_caps_via_peer();
   test_audio_appsrc_caps_property();
   test_synthetic_segment_gates_ready();
+  test_libpf_renderer_probe_suppression();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

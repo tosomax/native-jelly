@@ -104,6 +104,7 @@ check_pcmhd_export() {
 }
 check_pcmhd_export gst_element_factory_make
 check_pcmhd_export gst_element_factory_create
+check_pcmhd_export gst_pad_add_probe
 
 echo "== crash-report identity =="
 # Two facts a Sentry crash report is built out of, and BOTH fail silently when wrong: a frame comes
