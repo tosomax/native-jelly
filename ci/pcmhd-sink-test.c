@@ -157,9 +157,12 @@ static int fake_neutralize_renderer_probes(GstPad *pad, uint64_t session) {
   neutralize_calls++;
   if (result > 0)
     atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
-  else if (result == 0)
+  else if (result == 0) {
     atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed);
-  else
+    if (atomic_fetch_add_explicit(&told_no_candidates, 1, memory_order_relaxed) == 0)
+      sink_log("session=%llu no external downstream renderer probe yet; retry on next event (num_probes=1)",
+               (unsigned long long)session);
+  } else
     refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
   return result;
 }
