@@ -529,8 +529,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t session,", hook)
         self.assertIn("GstEvent *copy = s.copy_event(event);", hook)
         self.assertIn("GstEvent *direct = s.copy_event(event);", hook)
-        self.assertIn("int direct_ok = s.send_event(probe_pad, direct);", hook)
-        self.assertIn('if (!probe_pad || !nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())', hook)
+        self.assertIn("int direct_ok = s.send_event(renderer, direct);", hook)
+        self.assertIn("renderer_pad_ref(session)", hook)
+        self.assertIn('if (probe_pad && probe_session == session && nj_pcmhd_session_load() == session', hook)
         self.assertIn('forwarded %s to renderer ok=%d', hook)
         self.assertIn('s.event_has_name(event, "GstEventStreamStart")', body)
         self.assertIn('s.event_has_name(event, "GstEventSegment")', body)
@@ -664,30 +665,44 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("typedef GstEvent *(*event_new_segment_fn)(const GstSegment *);", hook)
         self.assertIn('SYM(segment_init, "gst_segment_init")', hook)
         self.assertIn('SYM(new_segment, "gst_event_new_segment")', hook)
+        self.assertIn("static GstPad *src_probe_pad_ref(uint64_t session)", hook)
+        self.assertIn("static GstPad *renderer_pad_ref(uint64_t session)", hook)
+        self.assertIn("static pthread_mutex_t synthetic_lock", hook)
         self.assertIn("static int send_synthetic_segment(GstPad *pad, uint64_t session, int rate)", hook)
         body_start = hook.index("static int send_synthetic_segment(")
         body_end = hook.index("/* audioresample src pad:", body_start)
         body = hook[body_start:body_end]
+        self.assertIn("pthread_mutex_lock(&synthetic_lock)", body)
+        self.assertIn("pthread_mutex_unlock(&synthetic_lock)", body)
         self.assertIn("_Alignas(8) unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES];", body)
         self.assertIn("s.segment_init((GstSegment *)storage, 3)", body)  # GST_FORMAT_TIME
         self.assertIn("s.new_segment((GstSegment *)storage)", body)
+        self.assertIn("renderer_pad_ref(session)", body)
+        self.assertIn("s.object_unref(renderer)", body)
+        self.assertIn("s.mini_object_unref(to_peer)", body)  # peer lookup failure leak fix
         self.assertIn("peer_ok = s.send_event(peer, to_peer);", body)
-        self.assertIn("s.send_event(probe_pad, to_renderer)", body)
-        self.assertLess(body.index("s.send_event(probe_pad, to_renderer)"),
+        self.assertLess(body.index("renderer_ok = s.send_event(renderer, to_renderer)"),
                         body.index("s.send_event(peer, to_peer)"))
         self.assertIn("synthetic segment sent to peer/renderer ok=%d/%d", body)
         self.assertIn("synthetic_segment_sent", body)
+        deferred = hook[hook.index("static void *deferred_caps_thread(void *arg)"):
+                        hook.index("/* Dev-only override used to bisect")]
+        self.assertIn("src_probe_pad_ref(d->session)", deferred)
+        self.assertIn("send_synthetic_segment(src, d->session, d->rate)", deferred)
+        self.assertIn("deferred carrier: synthetic segment not delivered", deferred)
         sink_start = hook.index("static int on_event(")
         sink_end = hook.index("/* libpf's probe on audioresample0:src", sink_start)
         sink = hook[sink_start:sink_end]
         self.assertIn("atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)", sink)
         self.assertIn("atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)", sink)
+        self.assertIn('!strcmp(label, "stream-start")', sink)
+        self.assertIn("atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)", sink)
         ready_helper = hook[hook.index("static void maybe_signal_ready("):sink_start]
-        for flag in ("renderer_probe_suppressed", "sink_segment_seen",
+        for flag in ("renderer_probe_suppressed", "sink_stream_start_seen", "sink_segment_seen",
                      "carrier_caps_seen", "synthetic_segment_ok"):
             self.assertIn(f"atomic_load_explicit(&{flag}, memory_order_relaxed)", ready_helper)
         self.assertIn("stream-start/segment/carrier CAPS ready; feed may start", ready_helper)
-        self.assertNotIn("nj_pcmhd_sink_ready(session);", sink[sink.index("if (state == 2)"):])
+        self.assertNotIn("told_ready_on_segment", hook)
         resample = hook[hook.index("static int on_resample_event("):]
         self.assertIn("if (!send_synthetic_segment(pad, session, rate))", resample)
         self.assertLess(resample.index("send_synthetic_segment(pad, session, rate)"),
@@ -695,11 +710,10 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("synthetic segment not delivered; carrier CAPS not sent", resample)
         self.assertIn("if (!atomic_load_explicit(&synthetic_segment_sent, memory_order_relaxed))", resample)
         self.assertIn("test_synthetic_segment_gates_ready", harness)
+        self.assertIn("test_ready_requires_stream_start", harness)
+        self.assertIn("test_deferred_caps_path_synthesizes_segment", harness)
         self.assertIn("static void fake_segment_init(void *segment, unsigned int format)", harness)
         self.assertIn("static GstEvent *fake_event_new_segment(const void *segment)", harness)
-        self.assertIn('assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0)', harness)
-        self.assertIn('assert(ready_calls == 0)', harness)
-        self.assertIn('assert(ready_calls == 1)', harness)
         self.assertIn('stream-start/segment/carrier CAPS ready; feed may start', harness)
 
     def test_libpf_renderer_event_probe_is_suppressed(self):
@@ -707,17 +721,27 @@ class PcmhdSourceContractTests(unittest.TestCase):
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         makefile = (ROOT / "Makefile").read_text()
         self.assertIn("unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,", hook)
-        self.assertIn('dlsym(RTLD_NEXT, "gst_pad_add_probe")', hook)
+        self.assertIn("static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)", hook)
+        self.assertIn("static add_probe_fn resolve_real_add_probe_locked(void)", hook)
+        self.assertIn("static pthread_mutex_t sym_lock", hook)
+        self.assertIn('(void *)fn == (void *)&gst_pad_add_probe', hook)
         self.assertIn("static add_probe_fn real_add_probe(void)", hook)
+        self.assertIn("pthread_mutex_lock(&pcmhd_lock)",
+                      hook[hook.rindex("unsigned long gst_pad_add_probe("):hook.rindex("GstElement *gst_element_factory_make(")])
         self.assertIn("pad == probe_pad && type == 0x40", hook)
-        self.assertIn("suppressed libpf renderer event probe mask=0x40 callback=%p", hook)
+        self.assertIn("real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)", hook)
+        self.assertIn("callback=%p replacement id=%lu", hook)
+        self.assertIn("if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed", hook)
         self.assertIn("return real(pad, type, callback, user_data, destroy_data);", hook)
-        self.assertIn("static _Atomic unsigned renderer_probe_suppressed;", hook)
         self.assertIn("-Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
         self.assertIn("test_libpf_renderer_probe_suppression", harness)
         self.assertIn("static unsigned long fake_real_add_probe(", harness)
+        self.assertIn("ext_callback", harness)
+        self.assertIn("ext_id", harness)
         self.assertIn("handle == (void *)-1 ? (void *)fake_real_add_probe", harness)
-        self.assertIn("gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0", harness)
+        self.assertIn("GstPad *sink_pad = probe_pad;", harness)
+        self.assertIn("sink_pad->ext_user == &user_marker", harness)
+        self.assertIn("last_real_add_probe_callback != libpf_probe_cb", harness)
         self.assertIn("last_real_add_probe_mask == 0x200", harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):

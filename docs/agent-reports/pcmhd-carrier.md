@@ -728,7 +728,10 @@ gli sticky event prima di qualsiasi buffer. Log una volta per sessione anche per
 non viene fatto il secondo invio. La CAPS carrier, le caps di `audio-app-es`, il primer e il deferred
 send restano invariati.
 
-### Aggiornamento alla revisione `dts-pcm-segment-gate`
+### Aggiornamento alla revisione `dts-pcm-segment-gate` (storico, superato)
+
+> Questa sezione descrive l'ordine CAPS→segment allora tentato. È superata dalle revisioni
+> successive: il segmento sintetico va ora **prima** delle CAPS carrier.
 
 Stream-start e segment arrivano ora al renderer, ma il log mostrava `carrier CAPS already complete` e
 `primer accepted; continuing feed` **prima** del segment (43 ms dopo): il feed partiva senza che il
@@ -778,3 +781,38 @@ fatti — `renderer_probe_suppressed`, `sink_segment_seen`, `carrier_caps_seen`,
 `synthetic_segment_ok` — valutati su entrambi gli eventi. Log once:
 `session=N stream-start/segment/carrier CAPS ready; feed may start`. Il segment upstream non viene
 rinoltrato dopo quello sintetico. Primer, caps di `audio-app-es` e deferred send invariati.
+
+### Aggiornamento finale (dopo il NO-GO di `49ba711`): fallback deferred, no-op probe e cinque fatti ready
+
+La review ha trovato un percorso che non passava da `on_resample_event`: `install_locked()` può
+trovare le CAPS già correnti sul pad e avviare `deferred_caps_thread()`, che inviava la CAPS carrier
+senza generare il segmento — `synthetic_segment_ok` restava 0 e il ready non arrivava mai.
+
+Correzioni:
+
+- `src_probe_pad_ref(session)` prende, sotto `pcmhd_lock`, una reference al primo src probe della
+  sessione. `deferred_caps_thread()` la usa per chiamare `send_synthetic_segment()` **prima** di
+  costruire/inviare la CAPS carrier; se manca il src pad o il segmento non riesce, scatta il
+  fail-closed e nessuna CAPS viene inviata.
+- `send_synthetic_segment()` è protetto da `synthetic_lock`: deferred thread e callback di streaming
+  non possono doppiare l'invio. `renderer_pad_ref(session)` restituisce una reference al sink pad
+  sotto lock, usata anche da `forward_sticky_to_peer()`; il riferimento è rilasciato dopo l'invio.
+- La risoluzione della vera `gst_pad_add_probe` è protetta da `sym_lock` e rigetta il caso in cui
+  `dlsym` restituisca il nostro wrapper.
+- La probe di libpf non viene più soppressa restituendo 0: viene sostituita da una probe no-op che
+  ritorna sempre `GST_PAD_PROBE_OK`, passando `user_data`/`destroy_data` originali alla vera
+  `gst_pad_add_probe`. Così libpf riceve un ID valido e la distruzione dei dati resta corretta; il
+  flag `renderer_probe_suppressed` è impostato solo se l'ID è nonzero, e il log riporta
+  `suppressed ... replacement id=<id>`. La maschera `0x40` è verificata nel callsite
+  `UriSWDecPlayer::addEventProbe` (disassembly: `movs r1,#0x40`).
+- Il ready richiede ora **cinque** fatti: `renderer_probe_suppressed`, `sink_stream_start_seen`
+  (solo dopo la neutralizzazione della probe), `sink_segment_seen`, `carrier_caps_seen` e
+  `synthetic_segment_ok`. Viene valutato su stream-start, segment e CAPS state=2; log once
+  `session=N stream-start/segment/carrier CAPS ready; feed may start`.
+- Le CAPS carrier continuano a seguire il segmento sintetico: **segment → CAPS → ready → feed**.
+  Se `gst_event_new_segment()` crea l'evento per il peer ma `gst_pad_get_peer()` fallisce, l'evento
+  viene rilasciato con `gst_mini_object_unref()` per evitare il leak.
+
+L'harness distingue ora la probe propria da quella esterna di libpf (ID/callback/user separati),
+verifica la no-op con ID valido, il percorso deferred, l'ordine stream-start→segment→CAPS e che il
+ready non arrivi senza stream-start.

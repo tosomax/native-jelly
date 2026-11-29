@@ -191,7 +191,8 @@ check('stream-start and segment copies are forwarded to the peer before data flo
       and 's.event_has_name(event, "GstEventSegment")' in hook
       and 'forwarded %s to audioresample peer ok=%d' in hook
       and 'GstEvent *direct = s.copy_event(event);' in hook
-      and 'int direct_ok = s.send_event(probe_pad, direct);' in hook
+      and 'int direct_ok = s.send_event(renderer, direct);' in hook
+      and 'renderer_pad_ref(session)' in hook
       and 'forwarded %s to renderer ok=%d' in hook
       and 'static GstEvent *fake_event_copy(const GstEvent *event)' in harness
       and 'install_sink_and_resample_for_test' in harness
@@ -348,33 +349,47 @@ check('audio appsrc gets 48 kHz/8ch caps at creation from both factories, video 
       and hook.count('set_audio_appsrc_caps_locked(element, session);') == 2
       and 'test_audio_appsrc_caps_property' in harness
       and 'video_appsrc.caps == 0' in harness)
-check('a synthetic segment after carrier CAPS gates the ready signal',
+check('synthetic segment precedes carrier CAPS on both the streaming and deferred paths',
       'SYM(segment_init, "gst_segment_init")' in hook
       and 'SYM(new_segment, "gst_event_new_segment")' in hook
       and 'static int send_synthetic_segment(GstPad *pad, uint64_t session, int rate)' in hook
       and '_Alignas(8) unsigned char storage[PCMHD_SEGMENT_STORAGE_BYTES]' in hook
-      and 's.segment_init((GstSegment *)storage, 3)' in hook
-      and 's.new_segment((GstSegment *)storage)' in hook
-      and 's.send_event(probe_pad, to_renderer)' in hook
-      and hook.index('s.send_event(probe_pad, to_renderer)') < hook.index('s.send_event(peer, to_peer)')
+      and 'static pthread_mutex_t synthetic_lock' in hook
+      and 'static GstPad *src_probe_pad_ref(uint64_t session)' in hook
+      and 'static GstPad *renderer_pad_ref(uint64_t session)' in hook
+      and 'renderer_pad_ref(session)' in hook
+      and 's.mini_object_unref(to_peer)' in hook
+      and 'src_probe_pad_ref(d->session)' in hook
+      and 'send_synthetic_segment(src, d->session, d->rate)' in hook
+      and 'deferred carrier: synthetic segment not delivered' in hook
       and 'synthetic segment not delivered; carrier CAPS not sent' in hook
       and hook.index('send_synthetic_segment(pad, session, rate)')
           < hook.index('s.caps_from_string(text)', hook.index('if (!send_synthetic_segment'))
       and 'synthetic segment sent to peer/renderer ok=%d/%d' in hook
-      and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
+      and 'test_deferred_caps_path_synthesizes_segment' in harness
+      and 'test_ready_requires_stream_start' in harness)
+check('ready requires five facts including stream-start after probe neutralization',
+      'atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)' in hook
+      and 'atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)' in hook
       and 'atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)' in hook
+      and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
       and 'stream-start/segment/carrier CAPS ready; feed may start' in hook
-      and 'test_synthetic_segment_gates_ready' in harness
-      and 'fake_event_new_segment' in harness)
-check('libpf renderer event probe is suppressed, all other add_probe calls forwarded',
+      and 'told_ready_on_segment' not in hook
+      and 'test_ready_requires_stream_start' in harness)
+check('libpf renderer probe is replaced by a valid no-op probe, never a zero id',
       'unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,' in hook
-      and 'pad == probe_pad && type == 0x40' in hook
-      and 'suppressed libpf renderer event probe mask=0x40 callback=%p' in hook
-      and 'dlsym(RTLD_NEXT, "gst_pad_add_probe")' in hook
+      and 'static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)' in hook
+      and 'static add_probe_fn resolve_real_add_probe_locked(void)' in hook
+      and '(void *)fn == (void *)&gst_pad_add_probe' in hook
+      and 'static pthread_mutex_t sym_lock' in hook
+      and 'real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)' in hook
+      and 'callback=%p replacement id=%lu' in hook
+      and 'if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed' in hook
       and 'return real(pad, type, callback, user_data, destroy_data);' in hook
-      and 'static _Atomic unsigned renderer_probe_suppressed;' in hook
+      and 'pad == probe_pad && type == 0x40' in hook
       and '-Wl,--export-dynamic-symbol=gst_pad_add_probe' in makefile
-      and 'test_libpf_renderer_probe_suppression' in harness)
+      and 'sink_pad->ext_user == &user_marker' in harness
+      and 'ext_callback' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

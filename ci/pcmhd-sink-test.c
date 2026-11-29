@@ -64,10 +64,16 @@ struct FakeNamedObject { int refs; const char *name; };
 
 struct GstPad {
   struct FakeNamedObject named;
+  /* Our probe: installed via the real-function fake, removed by fake_remove_probe. */
   int probes;
   unsigned long id;
   int (*callback)(GstPad *, void *, void *);
   void *user;
+  /* libpf's probe: installed through the interposer, kept separate so it cannot clobber ours. */
+  int ext_probes;
+  unsigned long ext_id;
+  int (*ext_callback)(GstPad *, void *, void *);
+  void *ext_user;
   GstElement *parent;
 };
 
@@ -227,11 +233,11 @@ static unsigned long fake_real_add_probe(GstPad *pad, unsigned int mask,
   last_real_add_probe_pad = pad;
   last_real_add_probe_mask = mask;
   last_real_add_probe_callback = callback;
-  pad->probes++;
-  pad->id = 5000 + real_add_probe_calls;
-  pad->callback = callback;
-  pad->user = user;
-  return pad->id;
+  pad->ext_probes++;
+  pad->ext_id = 5000 + real_add_probe_calls;
+  pad->ext_callback = callback;
+  pad->ext_user = user;
+  return pad->ext_id;
 }
 
 static void fake_remove_probe(GstPad *pad, unsigned long id) {
@@ -252,6 +258,20 @@ static GstPad *fake_get_peer(GstPad *pad) {
 /* No pad has current caps in the harness unless a test asks for them. */
 static GstCaps *fake_get_current_caps(GstPad *pad) { (void)pad; return 0; }
 
+/* Fire our probe first, then libpf's (now a no-op) probe: both see the same event. */
+static int fake_fire_pad_callbacks(GstPad *pad, GstEvent *event) {
+  FakeProbeInfo info = { event };
+  int ret = 0;
+  if (pad->callback)
+    ret = pad->callback(pad, &info, pad->user);
+  if (pad->ext_callback) {
+    int ext_ret = pad->ext_callback(pad, &info, pad->ext_user);
+    if (ext_ret)
+      ret = ext_ret;
+  }
+  return ret;
+}
+
 static int fake_send_event(GstPad *pad, GstEvent *event) {
   send_calls++;
   last_sent = event;
@@ -260,10 +280,8 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
     send_to_peer_calls++;
   else if (probe_pad && pad == probe_pad)
     send_to_probe_calls++;
-  if (send_result && pad->callback) {
-    FakeProbeInfo info = { event };
-    nested_return = pad->callback(pad, &info, pad->user);
-  }
+  if (send_result)
+    nested_return = fake_fire_pad_callbacks(pad, event);
   return send_result;
 }
 
@@ -378,7 +396,8 @@ static int fake_structure_get_boolean(const GstStructure *st, const char *field,
   return 0;
 }
 static void fake_mini_object_unref(void *object) {
-  assert(object == &carrier_caps || object == &appsrc_caps);
+  assert(object == &carrier_caps || object == &appsrc_caps
+         || object == &segment_events[0] || object == &segment_events[1]);
 }
 /* Both GstPad and GstElement start with a reference count. */
 struct FakeRefObject { int refs; };
@@ -1176,29 +1195,39 @@ static int libpf_probe_cb(GstPad *pad, void *info, void *user) {
 }
 
 static void test_libpf_renderer_probe_suppression(void) {
+  int user_marker = 7;
   reset();
   install_for_test();
+  GstPad *sink_pad = probe_pad; /* probe_pad becomes NULL on disarm */
   assert(real_add_probe_calls == 0); /* our own probe used the real-function fake, not the export */
 
-  /* libpf's EVENT_DOWNSTREAM probe on our renderer pad is suppressed exactly once. */
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
-  assert(real_add_probe_calls == 0);
+  /* libpf's EVENT_DOWNSTREAM probe on the renderer gets a no-op callback but a VALID id, and its
+   * user_data/destroy arguments are passed to the real add_probe unchanged. */
+  unsigned long id = gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, &user_marker, 0);
+  assert(id != 0);
+  assert(real_add_probe_calls == 1 && last_real_add_probe_pad == sink_pad);
+  assert(last_real_add_probe_callback != libpf_probe_cb);
+  assert(sink_pad->ext_id == id && sink_pad->ext_user == &user_marker);
+  assert(sink_pad->id != 0 && sink_pad->callback != 0); /* our own probe untouched */
   assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
   assert(strstr(hook_log_blob, "suppressed libpf renderer event probe mask=0x40 callback="));
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
+  assert(strstr(hook_log_blob, "replacement id="));
+  assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, &user_marker, 0) != 0);
   assert(count_needles(hook_log_blob, "suppressed libpf renderer event probe") == 1);
 
-  /* Another pad or another mask is forwarded to the real function. */
+  /* Another pad or another mask is forwarded verbatim (use a different pad for the other mask so
+   * the sink's own/external probe IDs are not disturbed). */
   assert(gst_pad_add_probe(&audio_queue_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 1 && last_real_add_probe_pad == &audio_queue_pad);
-  assert(gst_pad_add_probe(probe_pad, 0x200, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 2 && last_real_add_probe_mask == 0x200);
+  assert(real_add_probe_calls == 2 && last_real_add_probe_pad == &audio_queue_pad);
   assert(last_real_add_probe_callback == libpf_probe_cb);
+  assert(gst_pad_add_probe(&resample_element.pad, 0x200, libpf_probe_cb, 0, 0) != 0);
+  assert(real_add_probe_calls == 3 && last_real_add_probe_mask == 0x200);
 
   /* Once disarmed, even the same pad/mask is forwarded (no suppression outside the session). */
   nj_pcmhd_disarm();
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 3);
+  assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+  assert(real_add_probe_calls == 4 && last_real_add_probe_callback == libpf_probe_cb);
+  nj_pcmhd_disarm(); /* must not assert on the external probe id */
 }
 
 static void test_synthetic_segment_gates_ready(void) {
@@ -1206,10 +1235,13 @@ static void test_synthetic_segment_gates_ready(void) {
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  /* The four ready facts: libpf renderer probe suppressed, synthetic segment delivered, and the
-   * renderer has seen both a segment and carrier CAPS. Order is segment -> CAPS. */
-  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) == 0);
+  /* Five ready facts: libpf probe suppressed, stream-start and segment seen at the sink, carrier
+   * CAPS seen at the sink, synthetic segment delivered. Order is segment -> CAPS. */
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
   assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
+  assert(ready_calls == 0); /* segment and CAPS still missing */
 
   base_caps(&st, 0);
   st.rate = 48000;
@@ -1234,6 +1266,54 @@ static void test_synthetic_segment_gates_ready(void) {
   nj_pcmhd_disarm();
 }
 
+static void test_ready_requires_stream_start(void) {
+  GstStructure st;
+  reset();
+  property_ready_on_caps = 1;
+  install_sink_and_resample_for_test();
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
+  /* Segment and CAPS are present, but no stream-start: no feed. */
+  assert(atomic_load_explicit(&sink_segment_seen, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&carrier_caps_seen, memory_order_relaxed) == 1);
+  assert(ready_calls == 0);
+
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+  assert(ready_calls == 1);
+  nj_pcmhd_disarm();
+}
+
+static void test_deferred_caps_path_synthesizes_segment(void) {
+  reset();
+  property_ready_on_caps = 1;
+  install_sink_and_resample_for_test();
+  assert(gst_pad_add_probe(probe_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
+  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
+
+  /* The deferred thread bypasses on_resample_event: it must synthesize the segment itself. */
+  struct deferred_caps *d = calloc(1, sizeof(*d));
+  assert(d);
+  d->pad = &element.pad;
+  d->pad->named.refs = 1; /* deferred_caps_thread releases this reference */
+  d->rate = 48000;
+  d->mask = 0xc3f;
+  d->session = session;
+  deferred_caps_thread(d);
+
+  assert(segment_init_calls == 1 && new_segment_calls == 2);
+  assert(send_to_probe_calls >= 1 && send_to_peer_calls >= 2);
+  assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=1/1"));
+  assert(strstr(hook_log_blob, "deferred carrier caps sent rate=48000 ok=1"));
+  assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
+  assert(ready_calls == 1 && refused_calls == 0);
+  assert(element.pad.named.refs == 0);
+  nj_pcmhd_disarm();
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -1249,6 +1329,8 @@ int main(void) {
   test_audio_appsrc_caps_property();
   test_synthetic_segment_gates_ready();
   test_libpf_renderer_probe_suppression();
+  test_ready_requires_stream_start();
+  test_deferred_caps_path_synthesizes_segment();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }
