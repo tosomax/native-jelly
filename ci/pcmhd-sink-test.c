@@ -1309,8 +1309,15 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   d->rate = 48000;
   d->mask = 0xc3f;
   d->session = session;
+  caps_in_progress = 1; /* the renderer is open when the deferred CAPS are delivered */
   deferred_caps_thread(d);
+  caps_in_progress = 0;
 
+  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&sink_segment_seen, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&carrier_caps_seen, memory_order_relaxed) == 1);
+  assert(atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed) == 1);
   assert(segment_init_calls == 1 && new_segment_calls == 2);
   assert(send_calls == 3 && send_to_probe_calls == 2 && send_to_peer_calls == 1);
   assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
