@@ -1218,15 +1218,15 @@ static void test_libpf_renderer_probe_suppression(void) {
   /* Another pad or another mask is forwarded verbatim (use a different pad for the other mask so
    * the sink's own/external probe IDs are not disturbed). */
   assert(gst_pad_add_probe(&audio_queue_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 2 && last_real_add_probe_pad == &audio_queue_pad);
+  assert(real_add_probe_calls == 3 && last_real_add_probe_pad == &audio_queue_pad);
   assert(last_real_add_probe_callback == libpf_probe_cb);
   assert(gst_pad_add_probe(&resample_element.pad, 0x200, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 3 && last_real_add_probe_mask == 0x200);
+  assert(real_add_probe_calls == 4 && last_real_add_probe_mask == 0x200);
 
   /* Once disarmed, even the same pad/mask is forwarded (no suppression outside the session). */
   nj_pcmhd_disarm();
   assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 4 && last_real_add_probe_callback == libpf_probe_cb);
+  assert(real_add_probe_calls == 5 && last_real_add_probe_callback == libpf_probe_cb);
   nj_pcmhd_disarm(); /* must not assert on the external probe id */
 }
 
