@@ -371,6 +371,9 @@ check('synthetic segment precedes carrier CAPS on both the streaming and deferre
 check('ready requires five facts including stream-start after probe neutralization',
       'atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)' in hook
       and 'atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)' in hook
+      and 'maybe_signal_ready(session);' in hook[
+          hook.index('if (label && !strcmp(label, "stream-start"))'):
+          hook.index('/* A segment at the renderer')]
       and 'atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)' in hook
       and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
       and 'stream-start/segment/carrier CAPS ready; feed may start' in hook

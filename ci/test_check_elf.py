@@ -697,6 +697,9 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)", sink)
         self.assertIn('!strcmp(label, "stream-start")', sink)
         self.assertIn("atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)", sink)
+        stream_start = sink.index('if (label && !strcmp(label, "stream-start"))')
+        stream_end = sink.index("/* A segment at the renderer", stream_start)
+        self.assertIn("maybe_signal_ready(session);", sink[stream_start:stream_end])
         ready_helper = hook[hook.index("static void maybe_signal_ready("):sink_start]
         for flag in ("renderer_probe_suppressed", "sink_stream_start_seen", "sink_segment_seen",
                      "carrier_caps_seen", "synthetic_segment_ok"):

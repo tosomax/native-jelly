@@ -205,12 +205,12 @@ static _Atomic unsigned told_start_forward;
 static _Atomic unsigned told_segment_forward;
 static _Atomic unsigned told_start_renderer;
 static _Atomic unsigned told_segment_renderer;
-/* The ready signal is deferred until a segment arrives AFTER the carrier CAPS. */
+/* Ready waits for stream-start, a segment and carrier CAPS at the renderer. */
 static _Atomic unsigned carrier_caps_seen;
 static _Atomic unsigned synthetic_segment_sent;
 /* Ready is allowed only when BOTH synthetic deliveries succeeded. */
 static _Atomic unsigned synthetic_segment_ok;
-/* libpf's own renderer probe must be suppressed; ready requires all four facts below. */
+/* libpf's own renderer probe must be neutralized; ready requires all five facts below. */
 static _Atomic unsigned renderer_probe_suppressed;
 static _Atomic unsigned sink_stream_start_seen;
 static _Atomic unsigned sink_segment_seen;
@@ -910,9 +910,9 @@ static void schedule_deferred_caps(GstPad *pad, GstCaps *caps, uint64_t session)
   }
 }
 
-/* The feed may start only when the renderer is observable (libpf probe suppressed), a segment and
- * carrier CAPS were both seen at the sink, and our synthetic segment was delivered to both paths.
- * Evaluated on EITHER event so the synthetic order segment -> CAPS works as well as the reverse. */
+/* The feed may start only when the renderer is observable (libpf probe neutralized), stream-start,
+ * a segment and carrier CAPS were seen at the sink, and our synthetic segment was delivered to both
+ * paths. Evaluated on stream-start, segment and carrier CAPS so the gate is order-independent. */
 static void maybe_signal_ready(uint64_t session) {
   if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)
       || !atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)
@@ -958,6 +958,7 @@ static int on_event(GstPad *pad, void *info, void *user) {
   if (label && !strcmp(label, "stream-start")) {
     if (atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed))
       atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed);
+    maybe_signal_ready(session);
     return PCMHD_PROBE_OK;
   }
   /* A segment at the renderer is one of the five ready facts. Order no longer matters: the
@@ -1069,6 +1070,9 @@ static int send_synthetic_segment(GstPad *pad, uint64_t session, int rate) {
   (void)rate;
   int result = 0;
   pthread_mutex_lock(&synthetic_lock);
+  /* A deferred thread from a retired generation must not touch the new generation's flags. */
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    goto out;
   if (atomic_load_explicit(&synthetic_segment_sent, memory_order_relaxed)) {
     result = atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed) != 0;
     goto out;
