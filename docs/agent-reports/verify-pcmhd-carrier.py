@@ -237,7 +237,7 @@ check('hook resolves gst_pad_get_parent with a gst_object_get_parent fallback',
 check('pcm-multi-ch is set/verified on CAPS, never at element creation',
       'verify_multi_ch_on_caps_locked(pad, session)' in hook
       and hook.index('verify_multi_ch_on_caps_locked(pad, session)') < hook.index('state = is_our_pcm(caps);')
-      and 'audiosink found: probe %lu on sink pad"' in hook
+      and 'audiosink found: probe %lu on sink pad=%p"' in hook
       and 'pcm-multi-ch set/get verified' not in hook
       and 'pcm-multi-ch verified on CAPS' in hook
       and 'pcm-multi-ch not true on CAPS' in hook)
@@ -393,7 +393,7 @@ check('libpf renderer probe is replaced by a valid no-op probe, never a zero id'
       and 'callback=%p replacement id=%lu' in hook
       and 'if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed' in hook
       and 'return real(pad, type, callback, user_data, destroy_data);' in hook
-      and 'pad == probe_pad && type == 0x40' in hook
+      and 'pad == current_pad && type == 0x40' in hook
       and '-Wl,--export-dynamic-symbol=gst_pad_add_probe' in makefile
       and 'sink_pad->ext_user == &user_marker' in harness
       and 'ext_callback' in harness)

@@ -217,6 +217,8 @@ static _Atomic unsigned sink_stream_start_seen;
 static _Atomic unsigned sink_segment_seen;
 static _Atomic unsigned told_ready;
 static _Atomic unsigned told_synthetic_segment;
+/* Bounded diagnostic for the add_probe interposer: proves whether libpf reaches it and which pad. */
+static _Atomic unsigned told_add_probe_observe;
 /* One synthetic segment per session, even when the deferred thread and the streaming callback
  * both notice the CAPS. */
 static pthread_mutex_t synthetic_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -458,6 +460,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&sink_segment_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&told_ready, 0, memory_order_relaxed);
   atomic_store_explicit(&told_synthetic_segment, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_add_probe_observe, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -1276,8 +1279,8 @@ static void install_src_probe_locked(GstElement *element, uint64_t session) {
   src_probes[src_probes_count].id = id;
   src_probes_count++;
   char *name = s.object_get_name ? s.object_get_name(element) : 0;
-  sink_log("session=%llu audioresample %s found: probe %lu on src pad",
-           (unsigned long long)session, name ? name : "?", id);
+  sink_log("session=%llu audioresample %s found: probe %lu on src pad=%p",
+           (unsigned long long)session, name ? name : "?", id, (void *)pad);
   free_name_locked(name);
 }
 
@@ -1310,8 +1313,8 @@ static void install_locked(GstElement *sink, uint64_t session) {
    * yet, so the set/get round trip would fail. It is verified on the CAPS event in on_event(). */
   probe_installed_ms = monotonic_ms();
   probe_session = session;
-  sink_log("session=%llu audiosink found: probe %lu on sink pad",
-           (unsigned long long)session, probe_id);
+  sink_log("session=%llu audiosink found: probe %lu on sink pad=%p",
+           (unsigned long long)session, probe_id, (void *)pad);
   sink_log("session=%llu probe installed at %llums",
            (unsigned long long)session, (unsigned long long)probe_installed_ms);
   /* The pipeline may have pushed its CAPS before this probe existed (measured on the TV). Read the
@@ -1412,16 +1415,25 @@ static add_probe_fn real_add_probe(void) {
 unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,
                                 int (*callback)(GstPad *, void *, void *),
                                 void *user_data, void (*destroy_data)(void *)) {
+  uint64_t session = nj_pcmhd_session_load();
+  int suppress = 0, armed = 0;
+  GstPad *current_pad = 0;
+  uint64_t current_session = 0;
+  pthread_mutex_lock(&pcmhd_lock);
+  armed = nj_pcmhd_armed_load();
+  current_pad = probe_pad;
+  current_session = probe_session;
+  if (armed && current_session == session && session == nj_pcmhd_session_load()
+      && pad == current_pad && type == 0x40)
+    suppress = 1;
+  pthread_mutex_unlock(&pcmhd_lock);
+  if (armed && atomic_fetch_add_explicit(&told_add_probe_observe, 1, memory_order_relaxed) < 8)
+    sink_log("session=%llu add_probe observed pad=%p current=%p type=0x%x callback=%p probe_session=%llu suppress=%d",
+             (unsigned long long)session, (void *)pad, (void *)current_pad, type,
+             (void *)callback, (unsigned long long)current_session, suppress);
   add_probe_fn real = real_add_probe();
   if (!real)
     return 0;
-  uint64_t session = nj_pcmhd_session_load();
-  int suppress = 0;
-  pthread_mutex_lock(&pcmhd_lock);
-  if (nj_pcmhd_armed_load() && probe_session == session && session == nj_pcmhd_session_load()
-      && pad == probe_pad && type == 0x40)
-    suppress = 1;
-  pthread_mutex_unlock(&pcmhd_lock);
   if (suppress) {
     /* Keep libpf's data/destroy arguments; only the callback becomes harmless. */
     unsigned long id = real(pad, type, libpf_noop_probe_cb, user_data, destroy_data);

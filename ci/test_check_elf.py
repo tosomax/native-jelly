@@ -735,7 +735,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("s.forward_add_probe = resolve_real_add_probe_locked();", hook)
         self.assertIn("pthread_mutex_lock(&pcmhd_lock)",
                       hook[hook.rindex("unsigned long gst_pad_add_probe("):hook.rindex("GstElement *gst_element_factory_make(")])
-        self.assertIn("pad == probe_pad && type == 0x40", hook)
+        self.assertIn("pad == current_pad && type == 0x40", hook)
         self.assertIn("real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)", hook)
         self.assertIn("callback=%p replacement id=%lu", hook)
         self.assertIn("if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed", hook)
