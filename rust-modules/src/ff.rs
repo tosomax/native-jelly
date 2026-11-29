@@ -10299,8 +10299,8 @@ pub(crate) fn demux(
                                     crate::player::es_carrier::set_pcmhd(false);
                                     SHARED.native_audio_header_refused.store(true, Ordering::Release);
                                     SHARED.demux_failed.store(true, Ordering::Release);
-                                    avformat_close_input(&mut fmt);
-                                    free_avio(avio);
+                                    /* The common cleanup after the read loop closes fmt and frees
+                                     * avio exactly once. Closing here would double-free. */
                                     stop = true;
                                     break;
                                 }

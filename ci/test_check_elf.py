@@ -579,8 +579,14 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("one primer chunk (98304 B) was already queued", around)
         self.assertIn("PCM carrier primer accepted; continuing feed", feed[push_at:wait_at + 2000])
         self.assertNotIn("no carrier bytes fed", feed)
-        self.assertIn("avformat_close_input(&mut fmt)", around)
+        # The read-loop cleanup below closes fmt/frees avio exactly once; the primer failure
+        # block must not close/free again (double-free).
+        self.assertNotIn("avformat_close_input(&mut fmt)", around)
+        self.assertNotIn("free_avio(avio)", around)
         self.assertIn("SHARED.demux_failed.store(true, Ordering::Release)", around)
+        cleanup_at = feed.index("cleanup this stream", wait_at)
+        self.assertIn("avformat_close_input(&mut fmt)", feed[cleanup_at:cleanup_at + 1200])
+        self.assertIn("free_avio(avio)", feed[cleanup_at:cleanup_at + 1200])
         # Documentation of the helper no longer claims the wait precedes the first chunk.
         self.assertIn("one primer chunk", carrier)
         self.assertNotIn("before the demuxer writes its first chunk", carrier)
