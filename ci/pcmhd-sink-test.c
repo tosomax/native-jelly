@@ -111,17 +111,17 @@ static int nested_return;
 static GstEvent *last_sent;
 /* The carrier string built at runtime from the negotiated rate, captured by fake_caps_from_string. */
 static char last_caps_string[512];
-/* audioresample src-pad rewrite fixtures. */
+/* audioresample peer-injection fixtures. */
+static GstPad audio_queue_pad; /* the peer sink pad (audio-queue:sink) */
+static int peer_missing;
+static int get_peer_calls;
+static GstPad *last_send_pad;
 static GstElement resample_element;
 static GstElement audio_appsrc;
 static GstElement video_appsrc;
 static GstStructure appsrc_caps_structure;
 static GstCaps appsrc_caps = { &appsrc_caps_structure };
 static void base_caps(GstStructure *st, int es);
-static int push_result;
-static int push_calls;
-static GstEvent *last_pushed_event;
-static GstPad *last_push_pad;
 /* Stub for the Rust export used by sink_log(); the device build writes the real event log. */
 static char hook_log_blob[8192];
 static int hook_log_calls;
@@ -217,17 +217,13 @@ static void fake_remove_probe(GstPad *pad, unsigned long id) {
     pad->probes--;
 }
 
-/* gst_pad_push_event() on the audioresample src pad re-enters our probe. The in_src_rewrite guard
- * must stop the nested call from pushing a second event. */
-static int fake_pad_push_event(GstPad *pad, GstEvent *event) {
-  push_calls++;
-  last_pushed_event = event;
-  last_push_pad = pad;
-  if (pad->callback) {
-    FakeProbeInfo info = { event };
-    pad->callback(pad, &info, pad->user);
-  }
-  return push_result;
+/* gst_pad_get_peer returns a full reference to the downstream sink pad. The hook releases it. */
+static GstPad *fake_get_peer(GstPad *pad) {
+  get_peer_calls++;
+  if (!pad || peer_missing)
+    return 0;
+  audio_queue_pad.named.refs++;
+  return &audio_queue_pad;
 }
 
 /* No pad has current caps in the harness unless a test asks for them. */
@@ -236,6 +232,7 @@ static GstCaps *fake_get_current_caps(GstPad *pad) { (void)pad; return 0; }
 static int fake_send_event(GstPad *pad, GstEvent *event) {
   send_calls++;
   last_sent = event;
+  last_send_pad = pad;
   if (send_result && pad->callback) {
     FakeProbeInfo info = { event };
     nested_return = pad->callback(pad, &info, pad->user);
@@ -396,7 +393,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
   SYM("gst_pad_get_current_caps", fake_get_current_caps);
-  SYM("gst_pad_push_event", fake_pad_push_event);
+  SYM("gst_pad_get_peer", fake_get_peer);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
@@ -478,10 +475,11 @@ static void reset(void) {
   send_calls = 0;
   nested_return = -1;
   last_sent = 0;
-  push_result = 1;
-  push_calls = 0;
-  last_pushed_event = 0;
-  last_push_pad = 0;
+  last_send_pad = 0;
+  memset(&audio_queue_pad, 0, sizeof(audio_queue_pad));
+  audio_queue_pad.named.name = "audio-queue:sink";
+  peer_missing = 0;
+  get_peer_calls = 0;
   reset_counters_locked();
 }
 
@@ -900,17 +898,88 @@ static void test_structure_name_classification_and_log(void) {
   nj_pcmhd_disarm();
 }
 
-static void test_audioresample_probe_is_inert(void) {
-  /* The audioresample probe is kept only as a hook point: pushing from it never reached the
-   * renderer, and dropping the original left the sink without CAPS (the fallback crashed). The
-   * carrier CAPS is delivered by deferred_caps_thread() on the sink pad instead. */
+static void test_audioresample_caps_via_peer(void) {
+  const int rates[] = { 44100, 48000, 192000 };
   GstStructure st;
+
+  for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+    reset();
+    install_resample_for_test();
+    base_caps(&st, 0);
+    st.rate = rates[i];
+    /* The original CAPS always passes through: never DROP from this probe. */
+    assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+    assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent);
+    assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
+    assert(refused_calls == 0);
+
+    char expected_rate[64];
+    snprintf(expected_rate, sizeof(expected_rate), "rate=(int)%d", rates[i]);
+    assert(strstr(last_caps_string, expected_rate));
+    assert(strstr(last_caps_string, "data-rate=(int)192000"));
+    assert(strstr(last_caps_string, "clock-x4=(boolean)true"));
+    assert(strstr(last_caps_string, "es=(boolean)true"));
+    assert(strstr(last_caps_string, "codec-str=(string)mat"));
+
+    char expected_log[96];
+    snprintf(expected_log, sizeof(expected_log),
+             "audioresample caps via peer rate=%d ok=1", rates[i]);
+    assert(strstr(hook_log_blob, expected_log));
+
+    if (i == 0) {
+      assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+      assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
+      assert(count_needles(hook_log_blob, "audioresample caps via peer") == 1);
+    }
+    nj_pcmhd_disarm();
+    assert(src_probes_count == 0 && resample_element.pad.probes == 0);
+  }
+
+  /* No peer: preserve the original, log the reason, send nothing. */
+  reset();
+  install_resample_for_test();
+  peer_missing = 1;
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 0 && get_peer_calls == 1);
+  assert(strstr(hook_log_blob, "audioresample peer unavailable; original preserved"));
+  nj_pcmhd_disarm();
+
+  /* Refused peer send: still OK, with ok=0 logged and the peer reference released. */
+  reset();
+  install_resample_for_test();
+  send_result = 0;
+  base_caps(&st, 0);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(strstr(hook_log_blob, "audioresample caps via peer rate=48000 ok=0"));
+  nj_pcmhd_disarm();
+
+  /* Already-carrier, non-audio and unsupported rate are untouched. */
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 1);
+  st.rate = 48000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 0 && get_peer_calls == 0);
+
   reset();
   install_resample_for_test();
   base_caps(&st, 0);
   st.rate = 48000;
+  st.name = "video/x-raw";
   assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(push_calls == 0 && send_calls == 0 && refused_calls == 0);
+  assert(send_calls == 0 && get_peer_calls == 0);
+
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  st.rate = 96000;
+  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 0 && get_peer_calls == 0);
+  nj_pcmhd_disarm();
 
   reset();
   armed = 1;
@@ -973,7 +1042,7 @@ int main(void) {
   test_multi_ch_is_set_on_caps_not_at_creation();
   test_event_log_counts_and_probe_timing();
   test_structure_name_classification_and_log();
-  test_audioresample_probe_is_inert();
+  test_audioresample_caps_via_peer();
   test_audio_appsrc_caps_property();
   puts("pcmhd_sink host tests: OK");
   return 0;

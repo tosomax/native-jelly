@@ -506,22 +506,27 @@ class PcmhdSourceContractTests(unittest.TestCase):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         engine = (ROOT / "rust-modules/src/player/engine.rs").read_text()
-        # The rewrite now runs on the audioresample SRC pad: push + DROP there, never send_event
-        # into the sink pad from its own probe (that re-entered the probe and aborted the app).
+        # The rewrite runs on the audioresample SRC pad but sends to its PEER: libpf's probe on
+        # that same pad drops pushed CAPS, and sending into the sink pad from its own probe aborts.
         self.assertIn("#define PCMHD_SRC_PROBE_MASK 0x40u", hook)
         self.assertIn("#define PCMHD_SRC_PROBES_MAX 4", hook)
-        self.assertIn('SYM(push_event, "gst_pad_push_event")', hook)
+        self.assertIn('SYM(get_peer, "gst_pad_get_peer")', hook)
+        self.assertNotIn("gst_pad_push_event", hook)
         self.assertIn("static int on_resample_event(GstPad *pad, void *info, void *user)", hook)
         self.assertIn("static void install_src_probe_locked(GstElement *element, uint64_t session)", hook)
         self.assertIn('strcmp(factory_name, "audioresample")', hook)
         self.assertGreaterEqual(hook.count("install_src_probe_locked(element, session);"), 2)
         start = hook.index("static int on_resample_event(")
         end = hook.index("/* pcmhd_lock must be held. One entry per audioresample", start)
-        # The audioresample probe is deliberately inert: its push never reached the renderer and
-        # dropping the original left the sink without CAPS (the fallback then crashed).
         body = hook[start:end]
-        self.assertIn("DELIBERATELY INERT", body)
-        self.assertNotIn("push_event(pad, sent)", body)
+        self.assertIn("GstPad *peer = s.get_peer(pad);", body)
+        self.assertIn("int ok = s.send_event(peer, sent);", body)
+        self.assertIn("s.object_unref(peer)", body)
+        self.assertIn("audioresample caps via peer rate=%d ok=%d", body)
+        self.assertIn("audioresample peer unavailable; original preserved", body)
+        # The original event is never dropped: the libpf probe must see the state it expects.
+        self.assertNotIn("return PCMHD_PROBE_DROP;", body)
+        self.assertGreaterEqual(body.count("return PCMHD_PROBE_OK;"), 6)
         # The carrier CAPS is delivered by a detached thread on the sink pad, outside the streaming
         # callback: an in-probe send_event re-enters the pad and aborts the app.
         self.assertIn("static void *deferred_caps_thread(void *arg)", hook)
@@ -541,9 +546,11 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("es=(boolean)true", hook)
         self.assertIn("codec-str=(string)mat", hook)
         self.assertIn("PCMHD_CAPS", hook)  # kept as the 192 kHz reference constant
-        # Harness covers the inert audioresample probe, the deferred delivery and the sink states.
-        self.assertIn("test_audioresample_probe_is_inert", harness)
-        self.assertIn("static int fake_pad_push_event(GstPad *pad, GstEvent *event)", harness)
+        # Harness covers peer injection, no DROP, peer NULL/refused send and the sink states.
+        self.assertIn("test_audioresample_caps_via_peer", harness)
+        self.assertIn("static GstPad *fake_get_peer(GstPad *pad)", harness)
+        self.assertIn("audio_queue_pad", harness)
+        self.assertIn('assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK)', harness)
         self.assertIn("resample_factory", harness)
         self.assertIn("test_sink_refuses_non_carrier_without_sending_an_event", harness)
         self.assertIn("assert(send_calls == 0 && refused_calls == 0 && ready_calls == 0 && armed == 1)", harness)

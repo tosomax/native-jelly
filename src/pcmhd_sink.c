@@ -17,11 +17,11 @@
  *     interposition, unexpected caps, a missing property, or a rejected replacement all fail closed.
  *   - Both factory wrappers forward unconditionally; arming only adds the probe installation.
  *
- * The carrier CAPS replacement is pushed from the audioresample src pad (never sent into the sink
- * pad from its own probe: that re-enters the probe and aborts the app). A successful push does NOT
- * prove how LG's sink parsed it; that final step remains device-only evidence. The original CAPS
- * is dropped only after a successful push; on refusal it continues and Rust is disarmed before any
- * further carrier feed.
+ * The carrier CAPS replacement is sent from the audioresample src pad to its downstream PEER: a
+ * libpf probe on that pad drops events pushed there, and sending into the sink pad from its own
+ * probe re-enters that probe and aborts the app. The original CAPS always passes through (OK), so
+ * libpf sees the state it expects. A successful peer send does NOT prove how LG's sink parsed it;
+ * that final step remains device-only evidence.
  *
  * Log: the event log through `nj_pcmhd_hooks_log()` (Rust) is the primary channel — the file at
  * /tmp/nativejelly-pcmhd-sink.log is only a secondary copy. A failed fopen() can no longer hide
@@ -95,8 +95,9 @@ typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
-/* From a src pad gst_pad_send_event() fails ("wrong direction"); push is the public counterpart. */
-typedef int (*pad_push_event_fn)(GstPad *, GstEvent *);
+/* libpf has a probe on audioresample0:src that drops CAPS. Sending to the PEER (a sink pad)
+ * bypasses that probe and reaches the normal chain. */
+typedef GstPad *(*pad_get_peer_fn)(GstPad *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -133,7 +134,7 @@ struct syms {
   add_probe_fn add_probe;
   remove_probe_fn remove_probe;
   send_event_fn send_event;
-  pad_push_event_fn push_event;
+  pad_get_peer_fn get_peer;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -169,7 +170,7 @@ static unsigned src_probes_count;
 /* Installation timestamp/session for the disarm line: distinguishes "removed before CAPS". */
 static uint64_t probe_installed_ms;
 static uint64_t probe_session;
-/* gst_pad_push_event() re-enters the same probe; this guard stops a nested rewrite. */
+/* Defensive guard: the peer send must never be able to start a nested rewrite. */
 static __thread int in_src_rewrite;
 /* Real gst_element_factory_make may implement itself by calling gst_element_factory_create. Such a
  * nested create is an implementation detail of MAKE, not a libpf callsite: it must be forwarded
@@ -181,8 +182,9 @@ static _Atomic unsigned told_rewrite;
 static _Atomic unsigned told_refused;
 /* The CAPS-time parent name is logged once per installation, not once per event. */
 static _Atomic unsigned told_parent;
-/* The successful push at audioresample is logged once per session. */
+/* The peer-injection result is logged once per session, even when the trigger supplies the caps. */
 static _Atomic unsigned told_carrier_caps;
+static _Atomic unsigned told_peer_send;
 /* The audio appsrc caps property is set/logged once per session. */
 static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
@@ -406,6 +408,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
   atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
   atomic_store_explicit(&told_carrier_caps, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_peer_send, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -511,8 +514,8 @@ static int resolve_probe_locked(void) {
   SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
-  /* Src-pad rewrite needs push; send_event is never called from a probe again. */
-  SYM(push_event, "gst_pad_push_event");
+  /* Peer injection bypasses the libpf probe that drops CAPS on our own src pad. */
+  SYM(get_peer, "gst_pad_get_peer");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -845,20 +848,83 @@ static int on_event(GstPad *pad, void *info, void *user) {
   return PCMHD_PROBE_OK;
 }
 
-/* audioresample src pad: rewrite the CAPS BEFORE the renderer, never from inside the sink probe.
- * Sending an event into the sink pad from its own probe re-enters that probe and aborts the app
- * (SIGABRT on the TV, even for an identical CAPS). Pushing from this src pad reaches the normal
- * chain and dropping the original makes the carrier CAPS win. The data clock is carried by
- * data-rate/clock-x4 while the negotiated rate is preserved, so audioresample never converts. */
+/* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS events
+ * (probe_hook_marshal:<audioresample0:src> asked to drop item). Pushing our replacement here goes
+ * through that probe and is discarded, and dropping the original left the sink without CAPS.
+ * Send the carrier CAPS to the PEER (the downstream sink pad) instead: that path reaches the
+ * renderer. The original event is always passed through (OK) so libpf's probe sees the state it
+ * expects. The data clock is carried by data-rate/clock-x4 while the negotiated rate is preserved. */
 static int on_resample_event(GstPad *pad, void *info, void *user) {
-  /* DELIBERATELY INERT. Pushing a CAPS from here did not reach the renderer (the event was dropped
-   * downstream) and dropping the original left the sink without CAPS, so the app fell back and
-   * crashed (SIGSEGV). The carrier CAPS is now delivered by deferred_caps_thread() on the sink pad,
-   * outside the streaming callback. The probe is kept installed only as a hook point, and costs
-   * nothing on non-CAPS events. */
-  (void)pad; (void)info; (void)user;
+  uint64_t session = (uint64_t)(uintptr_t)user;
   if (in_src_rewrite)
     return PCMHD_PROBE_OK;
+  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return PCMHD_PROBE_OK;
+  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.get_peer || !s.send_event)
+    return PCMHD_PROBE_OK;
+  GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
+  if (!event || !s.event_has_name(event, "GstEventCaps"))
+    return PCMHD_PROBE_OK;
+  GstCaps *caps = 0;
+  s.event_parse_caps(event, &caps);
+  if (!caps)
+    return PCMHD_PROBE_OK;
+  GstStructure *st = s.caps_get_structure(caps, 0);
+  if (!st)
+    return PCMHD_PROBE_OK;
+  const char *name = s.structure_get_name(st);
+  const char *format = s.structure_get_string(st, "format");
+  const char *layout = s.structure_get_string(st, "layout");
+  int rate = 0, channels = 0, es = 0;
+  uint64_t mask = 0;
+  if (!name || strcmp(name, "audio/x-raw"))
+    return PCMHD_PROBE_OK;
+  if (!format || strcmp(format, "S16LE") || !layout || strcmp(layout, "interleaved"))
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "channels", &channels) || channels != 8)
+    return PCMHD_PROBE_OK;
+  if (!s.structure_get_int(st, "rate", &rate) || !pcm_rate_ok(rate))
+    return PCMHD_PROBE_OK;
+  if (s.structure_get_boolean(st, "es", &es) && es)
+    return PCMHD_PROBE_OK; /* already a carrier */
+  s.structure_get_uint64(st, "channel-mask", &mask);
+
+  char text[PCMHD_CARRIER_TEXT_MAX];
+  if (carrier_caps_override(text, sizeof(text))) {
+    if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
+      sink_log("session=%llu carrier caps from trigger: %s",
+               (unsigned long long)session, text);
+  } else {
+    carrier_caps_text(rate, mask, text, sizeof(text));
+  }
+  GstCaps *replacement = s.caps_from_string(text);
+  if (!replacement) {
+    sink_log("session=%llu audioresample caps_from_string refused; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  GstPad *peer = s.get_peer(pad);
+  if (!peer) {
+    s.mini_object_unref(replacement);
+    sink_log("session=%llu audioresample peer unavailable; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  GstEvent *sent = s.event_new_caps(replacement);
+  s.mini_object_unref(replacement);
+  if (!sent) {
+    s.object_unref(peer);
+    sink_log("session=%llu audioresample event_new_caps failed; original preserved",
+             (unsigned long long)session);
+    return PCMHD_PROBE_OK;
+  }
+  in_src_rewrite = 1;
+  int ok = s.send_event(peer, sent);
+  in_src_rewrite = 0;
+  s.object_unref(peer); /* gst_pad_get_peer returns a full reference */
+  if (atomic_fetch_add_explicit(&told_peer_send, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu audioresample caps via peer rate=%d ok=%d",
+             (unsigned long long)session, rate, ok);
   return PCMHD_PROBE_OK;
 }
 

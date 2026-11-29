@@ -164,20 +164,25 @@ check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hoo
 check('sink accepts 44100/48000/192000 PCM but refuses other rates',
       'rate == 44100 || rate == 48000 || rate == 192000' in hook
       and '44100/48000/192000' in hook)
-check('harness covers the inert audioresample probe and the sink states',
-      'test_audioresample_probe_is_inert' in harness
-      and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
+check('harness covers peer injection, no DROP and the sink states',
+      'test_audioresample_caps_via_peer' in harness
+      and 'static GstPad *fake_get_peer(GstPad *pad)' in harness
+      and 'audio_queue_pad' in harness
       and 'resample_factory' in harness
       and 'test_sink_refuses_non_carrier_without_sending_an_event' in harness
-      and 'assert(send_calls == 0 && refused_calls == 0 && ready_calls == 0 && armed == 1)' in harness)
-check('carrier CAPS is delivered by a deferred thread, never from inside a probe',
+      and 'assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK)' in harness)
+check('audioresample CAPS goes to the peer; the sink CAPS is delivered by a deferred thread',
       'static void *deferred_caps_thread(void *arg)' in hook
       and 'pthread_create(&th, 0, deferred_caps_thread, d)' in hook
       and 'int ok = s.send_event(d->pad, event);' in hook
-      and 'static int on_resample_event(GstPad *pad, void *info, void *user)' in hook
-      and 'carrier caps pushed at audioresample rate=%d' not in hook
       and 's.object_ref(pad);' in hook
-      and 'deferred carrier caps sent rate=%d ok=%d' in hook)
+      and 'deferred carrier caps sent rate=%d ok=%d' in hook
+      and 'SYM(get_peer, "gst_pad_get_peer")' in hook
+      and 'gst_pad_push_event' not in hook
+      and 'GstPad *peer = s.get_peer(pad);' in hook
+      and 'int ok = s.send_event(peer, sent);' in hook
+      and 's.object_unref(peer)' in hook
+      and 'audioresample caps via peer rate=%d ok=%d' in hook)
 check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
       'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
       and 'rate=(int)%d' in hook

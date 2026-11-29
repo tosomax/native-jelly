@@ -664,3 +664,25 @@ Le caps impostate sono `audio/x-raw`, `format=S16LE`, `layout=interleaved`, `rat
 fluire verso audioresample e il renderer. La modifica vale sia per `gst_element_factory_make` sia per
 `gst_element_factory_create`. Invariati: probe audioresample (inerti), probe sink, deferred send e
 primer Rust.
+
+### Aggiornamento alla revisione `dts-pcm-peer-resample`
+
+Le caps dell'`audio-app-es` ora raggiungono `audioresample0:src`, ma vengono droppate dalla probe
+di libpf su quello stesso pad (`probe_hook_marshal:<audioresample0:src> asked to drop item`): il push
+sul pad passa dalla catena di probe di libpf e viene scartato, senza raggiungere il renderer.
+
+La probe audioresample torna attiva ma cambia bersaglio:
+
+- riconosce CAPS `GstEventCaps` con struttura `audio/x-raw` S16LE/interleaved/8ch e rate
+  44100/48000/192000, con `es` non true;
+- costruisce la caps carrier con `carrier_caps_text()` (rispetta l'override del trigger) e ne crea
+  l'evento;
+- ottiene il **peer** del src pad con `gst_pad_get_peer` (sul lato downstream, un sink pad) e invia
+  l'evento con `gst_pad_send_event(peer, …)`, rilasciando poi peer e caps;
+- log una volta per sessione: `session=N audioresample caps via peer rate=<rate> ok=<0|1>`;
+- ritorna **sempre `PCMHD_PROBE_OK`**: l'evento originale continua e la probe di libpf gestisce lo
+  stato che si aspetta. Nessun DROP da questa probe.
+
+Se il peer manca o l'invio fallisce viene loggato il motivo e l'evento originale passa comunque
+(fail-open sull'originale, senza toccare il fail-closed del carrier). Il percorso del sink, il
+deferred send, il primer Rust e le caps impostate su `audio-app-es` restano invariati.
