@@ -112,6 +112,7 @@ static int property_ready_on_caps;
 static int caps_in_progress;
 static int pad_get_parent_missing; /* model a firmware that exports only the macro target */
 static int send_result;
+static int send_fail_after = -1; /* -1: never; otherwise fail this zero-based send and later */
 static int send_calls;
 static int nested_return;
 static GstEvent *last_sent;
@@ -273,16 +274,17 @@ static int fake_fire_pad_callbacks(GstPad *pad, GstEvent *event) {
 }
 
 static int fake_send_event(GstPad *pad, GstEvent *event) {
-  send_calls++;
+  int call_index = send_calls++;
+  int ok = send_result && (send_fail_after < 0 || call_index < send_fail_after);
   last_sent = event;
   last_send_pad = pad;
   if (pad == &audio_queue_pad)
     send_to_peer_calls++;
   else if (probe_pad && pad == probe_pad)
     send_to_probe_calls++;
-  if (send_result)
+  if (ok)
     nested_return = fake_fire_pad_callbacks(pad, event);
-  return send_result;
+  return ok;
 }
 
 /* The nested replacement CAPS carries a GstEventCaps structure, like the real gst_event_new_caps. */
@@ -563,6 +565,7 @@ static void reset(void) {
   caps_in_progress = 0;
   pad_get_parent_missing = 0;
   send_result = 1;
+  send_fail_after = -1;
   send_calls = 0;
   nested_return = -1;
   last_sent = 0;
@@ -1016,13 +1019,14 @@ static void test_audioresample_caps_via_peer(void) {
 
   for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
     reset();
-    install_resample_for_test();
+    install_sink_and_resample_for_test();
     base_caps(&st, 0);
     st.rate = rates[i];
-    /* The original CAPS always passes through: never DROP from this probe. */
+    /* The original CAPS always passes through: never DROP from this probe. The synthetic segment
+     * is delivered to renderer+peer before the carrier CAPS goes to the peer. */
     assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-    assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent);
-    assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
+    assert(send_calls == 3 && last_send_pad == &audio_queue_pad && last_sent);
+    assert(get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
     assert(refused_calls == 0);
 
     char expected_rate[64];
@@ -1040,32 +1044,36 @@ static void test_audioresample_caps_via_peer(void) {
 
     if (i == 0) {
       assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-      assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
+      assert(send_calls == 4 && get_peer_calls == 3 && audio_queue_pad.named.refs == 0);
       assert(count_needles(hook_log_blob, "audioresample caps via peer") == 1);
     }
     nj_pcmhd_disarm();
     assert(src_probes_count == 0 && resample_element.pad.probes == 0);
   }
 
-  /* No peer: preserve the original, log the reason, send nothing. */
+  /* No peer: the renderer gets the synthetic segment, the peer delivery fails closed, and no
+   * carrier CAPS is sent. The original CAPS still passes through. */
   reset();
-  install_resample_for_test();
+  install_sink_and_resample_for_test();
   peer_missing = 1;
   base_caps(&st, 0);
   st.rate = 48000;
   assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 0 && get_peer_calls == 1);
-  assert(strstr(hook_log_blob, "audioresample peer unavailable; original preserved"));
+  assert(send_calls == 1 && send_to_probe_calls == 1 && get_peer_calls == 1);
+  assert(refused_calls == 1);
+  assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=0/1"));
+  assert(strstr(hook_log_blob, "synthetic segment not delivered; carrier CAPS not sent"));
   nj_pcmhd_disarm();
 
-  /* Refused peer send: still OK, with ok=0 logged and the peer reference released. */
+  /* Refused carrier CAPS peer send: the two segment deliveries succeed, then the third send
+   * (carrier CAPS) fails. The original still passes through and the peer reference is released. */
   reset();
-  install_resample_for_test();
-  send_result = 0;
+  install_sink_and_resample_for_test();
+  send_fail_after = 2;
   base_caps(&st, 0);
   st.rate = 48000;
   assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(send_calls == 3 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
   assert(strstr(hook_log_blob, "audioresample caps via peer rate=48000 ok=0"));
   nj_pcmhd_disarm();
 
