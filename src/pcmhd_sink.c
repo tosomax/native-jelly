@@ -584,20 +584,17 @@ static int base_pcm_matches(GstStructure *st) {
  * declared by data-rate=192000 + clock-x4, not by raising the PCM rate (which would resample). */
 #define PCMHD_CARRIER_TEXT_MAX 512
 static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size) {
-  if (mask)
-    snprintf(out, size,
-             "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, "
-             "rate=(int)%d, channels=(int)8, channel-mask=(bitmask)0x%llx, "
-             "es=(boolean)true, codec-str=(string)mat, clock-x4=(boolean)true, "
-             "data-rate=(int)192000, data-channels=(int)8, data-bps=(int)16, acmod=(uint)0",
-             rate, (unsigned long long)mask);
-  else
-    snprintf(out, size,
-             "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, "
-             "rate=(int)%d, channels=(int)8, es=(boolean)true, codec-str=(string)mat, "
-             "clock-x4=(boolean)true, data-rate=(int)192000, data-channels=(int)8, "
-             "data-bps=(int)16, acmod=(uint)0",
-             rate);
+  /* libpf's raw PCM caps often carry mask=0. The donor's carrier shape uses 0xc3f (7.1), and the
+   * LG renderer needs that field to classify the complete carrier; default it instead of omitting
+   * it, which made is_our_pcm() stay at state=1 even though es/codec/data were already present. */
+  if (!mask)
+    mask = 0xc3f;
+  snprintf(out, size,
+           "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, "
+           "rate=(int)%d, channels=(int)8, channel-mask=(bitmask)0x%llx, "
+           "es=(boolean)true, codec-str=(string)mat, clock-x4=(boolean)true, "
+           "data-rate=(int)192000, data-channels=(int)8, data-bps=(int)16, acmod=(uint)0",
+           rate, (unsigned long long)mask);
 }
 
 /* Deferred carrier CAPS delivery. Sending a CAPS event into the sink FROM ITS OWN PROBE aborts the
