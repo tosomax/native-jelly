@@ -149,13 +149,12 @@ check('hook never invents a DTS codec label', 'codec-str=(string)dts' not in hoo
 check('sink accepts 44100/48000/192000 PCM but refuses other rates',
       'rate == 44100 || rate == 48000 || rate == 192000' in hook
       and '44100/48000/192000' in hook)
-check('harness covers audioresample push, 96000 refusal and sink refusal without send',
-      'test_audioresample_carrier_push' in harness
+check('harness covers the inert audioresample probe and the sink states',
+      'test_audioresample_probe_is_inert' in harness
       and 'static int fake_pad_push_event(GstPad *pad, GstEvent *event)' in harness
       and 'resample_factory' in harness
-      and '{ 44100, 48000, 192000 }' in harness
-      and 'st.rate = 96000;' in harness
-      and 'test_sink_refuses_non_carrier_without_sending_an_event' in harness)
+      and 'test_sink_refuses_non_carrier_without_sending_an_event' in harness
+      and 'assert(send_calls == 0 && refused_calls == 0 && ready_calls == 0 && armed == 1)' in harness)
 check('carrier CAPS is delivered by a deferred thread, never from inside a probe',
       'static void *deferred_caps_thread(void *arg)' in hook
       and 'pthread_create(&th, 0, deferred_caps_thread, d)' in hook

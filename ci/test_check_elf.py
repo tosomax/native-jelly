@@ -540,14 +540,12 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("es=(boolean)true", hook)
         self.assertIn("codec-str=(string)mat", hook)
         self.assertIn("PCMHD_CAPS", hook)  # kept as the 192 kHz reference constant
-        # Harness covers push/DROP, already-carrier, push failure, unsupported caps and disarm.
-        self.assertIn("test_audioresample_carrier_push", harness)
+        # Harness covers the inert audioresample probe, the deferred delivery and the sink states.
+        self.assertIn("test_audioresample_probe_is_inert", harness)
         self.assertIn("static int fake_pad_push_event(GstPad *pad, GstEvent *event)", harness)
         self.assertIn("resample_factory", harness)
-        self.assertIn("{ 44100, 48000, 192000 }", harness)
-        self.assertIn("st.rate = 96000;", harness)
         self.assertIn("test_sink_refuses_non_carrier_without_sending_an_event", harness)
-        self.assertIn('assert(send_calls == 0 && refused_calls == 1', harness)
+        self.assertIn("assert(send_calls == 0 && refused_calls == 0 && ready_calls == 0 && armed == 1)", harness)
         # The Load still declares 48 kHz (libpf's ceiling); the data clock stays 192 kHz.
         self.assertIn('"channelMode":"8-channel","layout":"interleaved","sampleRate":48', engine)
         self.assertIn('"sampleRate": 48, "bitsPerSample": 16', engine)
