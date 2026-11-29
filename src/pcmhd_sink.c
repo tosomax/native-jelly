@@ -13,19 +13,25 @@
  *   - Event/probe access uses public GStreamer functions; `pcm-multi-ch` is set/verified on the
  *     CAPS event (after the renderer is open) through exported GObject set/get functions, not donor
  *     struct offsets or non-exported GLib macros.
- *   - Rust does not feed a carrier chunk until this probe reports accepted carrier CAPS. Missing
- *     interposition, unexpected caps, a missing property, or a rejected replacement all fail closed.
+ *   - Rust does not feed a carrier chunk until this probe reports accepted carrier CAPS. Unexpected
+ *     caps, a missing property, or a rejected replacement all fail closed.
  *   - Both factory wrappers forward unconditionally; arming only adds the probe installation.
  *
- * The carrier CAPS replacement is sent from the audioresample src pad to its downstream PEER: a
- * libpf probe on that pad drops events pushed there, and sending into the sink pad from its own
- * probe re-enters that probe and aborts the app. The original CAPS always passes through (OK), so
- * libpf sees the state it expects. A successful peer send does NOT prove how LG's sink parsed it;
- * that final step remains device-only evidence.
+ * The carrier CAPS replacement is sent from the audioresample src pad to its downstream PEER:
+ * sending into the sink pad from the sink's own probe re-enters that probe and aborts the TV. The
+ * original CAPS always passes through (OK==1), so the normal chain sees the state it expects. A
+ * successful peer send does NOT prove how LG's sink parsed it; that final step remains device-only
+ * evidence.
+ *
+ * IMPORTANT (root cause of the earlier NO-GO): the real GstPadProbeReturn enum is
+ * GST_PAD_PROBE_DROP==0 and GST_PAD_PROBE_OK==1. Inverting those two values made every one of our
+ * probes drop every event, which looked like an external "probe that drops stream-start/segment/
+ * CAPS". There is NO interposer and NO private pad-probe layout access: all probes are installed
+ * through the public gst_pad_add_probe resolved from libgstreamer.
  *
  * Log: the event log through `nj_pcmhd_hooks_log()` (Rust) is the primary channel — the file at
  * /tmp/nativejelly-pcmhd-sink.log is only a secondary copy. A failed fopen() can no longer hide
- * whether an interposer was reached.
+ * whether a wrapper was reached.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -63,42 +69,16 @@ extern void nj_pcmhd_hooks_log(const char *message);
 #define PCMHD_APPSRC_CAPS \
   "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, " \
   "channels=(int)8, channel-mask=(bitmask)0xc3f"
-/* Public GstPadProbeType EVENT_DOWNSTREAM|EVENT_FLUSH and GstPadProbeReturn OK/DROP. */
+/* Public GstPadProbeType EVENT_DOWNSTREAM|EVENT_FLUSH. */
 #define PCMHD_EVENT_PROBE_MASK 0x140u
 /* The audioresample src pad sees downstream events only; no FLUSH bit is needed. */
 #define PCMHD_SRC_PROBE_MASK 0x40u
 /* Several audioresample elements may exist; keep one probe per src pad. */
 #define PCMHD_SRC_PROBES_MAX 4
-#define PCMHD_PROBE_OK 0
-#define PCMHD_PROBE_DROP 1
-
-/* App-scoped renderer cleanup: the TRIGGER is checked once, the probe LIST is retried until a
- * foreign probe is removed. WITHOUT either trigger file NO private offset is read:
- * a TV run showed the add_probe wrapper called only once during dvbin (pad=NULL, type=0x72), so the
- * interposer cannot be the path that installs the probe dropping stream-start/segment/CAPS on
- * lgaudiorender0:sink. The probe list must therefore be enumerated on the pad itself. */
-#define PCMHD_PROBECLEAN_PRIMARY \
-  "/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"
-#define PCMHD_PROBECLEAN_FALLBACK "/tmp/nativejelly-pcmhd-probeclean"
-
-/* GHook/GstPad layout from the REAL DWARF of libgstreamer 1.24.0.0 on the television (32-bit ARM).
- * These offsets are NOT portable and are never used unless the trigger above is present. Every
- * read is gated by the runtime validation in neutralize_renderer_probes(). */
-#define PCMHD_PAD_OFF_PROBES 104u         /* GstPad.probes: embedded GHookList */
-#define PCMHD_PAD_OFF_NUM_PROBES 272u     /* GstPad.num_probes: guint */
-#define PCMHD_HOOK_LIST_OFF_HOOK_SIZE 4u  /* GHookList.hook_size: guint16 */
-#define PCMHD_HOOK_LIST_OFF_IS_SETUP 6u   /* GHookList.is_setup: guint8 */
-#define PCMHD_HOOK_LIST_OFF_HOOKS 8u      /* GHookList.hooks: GHook* */
-#define PCMHD_HOOK_OFF_NEXT 4u            /* GHook.next: GHook* */
-#define PCMHD_HOOK_OFF_HOOK_ID 16u        /* GHook.hook_id: gulong (32-bit on target) */
-#define PCMHD_HOOK_OFF_FLAGS 20u          /* GHook.flags: guint */
-#define PCMHD_HOOK_OFF_FUNC 24u           /* GHook.func: GHookFunc */
-#define PCMHD_HOOK_FLAG_ACTIVE 1u         /* G_HOOK_FLAG_ACTIVE */
-#define PCMHD_HOOK_FLAG_USER_SHIFT 4u     /* G_HOOK_FLAG_USER_SHIFT; mask = flags >> 4 */
-#define PCMHD_MAX_PROBES 64u
-#define PCMHD_HOOK_SIZE_MIN 32u
-#define PCMHD_HOOK_SIZE_MAX 512u
-#define PCMHD_PROBECLEAN_MODULE_MAX 64u
+/* GstPadProbeReturn from the REAL enum on the TV: GST_PAD_PROBE_DROP == 0, GST_PAD_PROBE_OK == 1.
+ * The old inverted values (OK=0/DROP=1) made every one of our callbacks DROP every event. */
+#define PCMHD_PROBE_OK 1
+#define PCMHD_PROBE_DROP 0
 
 typedef struct GstElement GstElement;
 typedef struct GstElementFactory GstElementFactory;
@@ -123,8 +103,8 @@ typedef GstElement *(*get_parent_fn)(void *);
 typedef unsigned long (*add_probe_fn)(GstPad *, unsigned int, int (*)(GstPad *, void *, void *), void *, void (*)(void *));
 typedef void (*remove_probe_fn)(GstPad *, unsigned long);
 typedef int (*send_event_fn)(GstPad *, GstEvent *);
-/* libpf has a probe on audioresample0:src that drops CAPS. Sending to the PEER (a sink pad)
- * bypasses that probe and reaches the normal chain. */
+/* Send to the PEER (a sink pad) so the replacement CAPS reaches the normal chain without a
+ * re-entrant send from our own probe. */
 typedef GstPad *(*pad_get_peer_fn)(GstPad *);
 /* Sticky events must be COPIED: gst_pad_send_event consumes the event it is given. */
 typedef GstEvent *(*event_copy_fn)(const GstEvent *);
@@ -156,11 +136,6 @@ typedef GstCaps *(*get_current_caps_fn)(GstPad *);
 typedef void (*g_object_set_fn)(void *, const char *, ...);
 typedef void (*g_object_get_fn)(void *, const char *, ...);
 
-/* The dev-only interposer is declared early so symbol resolution can reject resolving to itself. */
-unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,
-                                int (*callback)(GstPad *, void *, void *),
-                                void *user_data, void (*destroy_data)(void *));
-
 struct syms {
   int make_ready;
   int create_ready;
@@ -171,8 +146,7 @@ struct syms {
   g_free_fn g_free_sym;
   get_pad_fn get_static_pad;
   get_parent_fn get_parent;
-  add_probe_fn add_probe;          /* real function used to install our own probes */
-  add_probe_fn forward_add_probe;  /* real function used by the exported interposer */
+  add_probe_fn add_probe;          /* public gst_pad_add_probe, resolved from libgstreamer */
   remove_probe_fn remove_probe;
   send_event_fn send_event;
   pad_get_peer_fn get_peer;
@@ -239,35 +213,15 @@ static _Atomic unsigned carrier_caps_seen;
 static _Atomic unsigned synthetic_segment_sent;
 /* Ready is allowed only when BOTH synthetic deliveries succeeded. */
 static _Atomic unsigned synthetic_segment_ok;
-/* libpf's own renderer probe must be neutralized; ready requires all five facts below. */
-static _Atomic unsigned renderer_probe_suppressed;
-/* The TRIGGER FILE is checked/cached once per session; the renderer probe LIST is retried on every
- * sink event until renderer_probe_suppressed is set. The TV showed num_probes=1 (only our on_event)
- * at the first stream-start, with the foreign probe appearing later. */
-static _Atomic uint64_t probeclean_trigger_checked_session;
-/* 0 = not checked yet, 1 = trigger present, 2 = trigger absent. */
-static _Atomic int probeclean_trigger_state;
-static _Atomic unsigned probeclean_absent_refused;
-/* No foreign probe at a given event: that stream-start really reached the renderer, so it must not
- * be lost just because a probe appears later. Ready itself still waits for suppression. */
-static _Atomic unsigned renderer_probe_absent_seen;
-static _Atomic unsigned told_no_candidates;
-/* Serializes the ONE file check per session so a concurrent event cannot skip its own handling
- * while the winner is still in fopen(): every event sees the cached result before continuing. */
-static pthread_mutex_t probeclean_trigger_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Ready needs four facts: stream-start, segment and carrier CAPS at the sink, plus our synthetic
+ * segment delivered to both the peer and the renderer. */
 static _Atomic unsigned sink_stream_start_seen;
 static _Atomic unsigned sink_segment_seen;
 static _Atomic unsigned told_ready;
 static _Atomic unsigned told_synthetic_segment;
-/* Bounded diagnostic for the add_probe interposer: proves whether libpf reaches it and which pad. */
-static _Atomic unsigned told_add_probe_observe;
-/* The interposer's no-op is diagnostic only: it never satisfies the ready gate. */
-static _Atomic unsigned told_probe_noop;
 /* One synthetic segment per session, even when the deferred thread and the streaming callback
  * both notice the CAPS. */
 static pthread_mutex_t synthetic_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Guards resolution of the real add_probe against the interposer's own symbol. */
-static pthread_mutex_t sym_lock = PTHREAD_MUTEX_INITIALIZER;
 /* The audio appsrc caps property is set/logged once per session. */
 static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
@@ -499,18 +453,10 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&carrier_caps_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&synthetic_segment_sent, 0, memory_order_relaxed);
   atomic_store_explicit(&synthetic_segment_ok, 0, memory_order_relaxed);
-  atomic_store_explicit(&renderer_probe_suppressed, 0, memory_order_relaxed);
-  atomic_store_explicit(&probeclean_trigger_checked_session, 0, memory_order_relaxed);
-  atomic_store_explicit(&probeclean_trigger_state, 0, memory_order_relaxed);
-  atomic_store_explicit(&probeclean_absent_refused, 0, memory_order_relaxed);
-  atomic_store_explicit(&renderer_probe_absent_seen, 0, memory_order_relaxed);
-  atomic_store_explicit(&told_no_candidates, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_stream_start_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&sink_segment_seen, 0, memory_order_relaxed);
   atomic_store_explicit(&told_ready, 0, memory_order_relaxed);
   atomic_store_explicit(&told_synthetic_segment, 0, memory_order_relaxed);
-  atomic_store_explicit(&told_add_probe_observe, 0, memory_order_relaxed);
-  atomic_store_explicit(&told_probe_noop, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -524,159 +470,6 @@ static void refuse_carrier(uint64_t session, const char *why) {
   nj_pcmhd_sink_refused(session);
 }
 
-/* Forward declaration: our sink probe is recognized by its callback and is NEVER removed. */
-static int on_event(GstPad *pad, void *info, void *user);
-
-/* Private-layout readers. memcpy keeps the reads aligned-safe and aliasing-safe; every field is
- * validated before these helpers run, and the whole block is reachable only through the trigger. */
-static uint16_t probeclean_u16(const unsigned char *p) {
-  uint16_t v;
-  memcpy(&v, p, sizeof(v));
-  return v;
-}
-static uint32_t probeclean_u32(const unsigned char *p) {
-  uint32_t v;
-  memcpy(&v, p, sizeof(v));
-  return v;
-}
-static void *probeclean_ptr(const unsigned char *p) {
-  uint32_t v;
-  memcpy(&v, p, sizeof(v));
-  return (void *)(uintptr_t)v;
-}
-static int probeclean_aligned(const void *p) {
-  return (((uintptr_t)p) & 3u) == 0;
-}
-
-/* Real app-scoped trigger check, mirroring the other dev triggers' two paths. The host harness
- * replaces the function pointer below, so it performs NO filesystem I/O and never touches a fake
- * GstPad layout. */
-static int probeclean_trigger_file(void) {
-  FILE *f = fopen(PCMHD_PROBECLEAN_PRIMARY, "r");
-  if (!f)
-    f = fopen(PCMHD_PROBECLEAN_FALLBACK, "r");
-  if (!f)
-    return 0;
-  fclose(f);
-  return 1;
-}
-static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;
-
-struct probeclean_candidate {
-  unsigned long id;
-  char module[PCMHD_PROBECLEAN_MODULE_MAX];
-};
-
-/* Enumerate the sink pad's GHookList and remove ONLY foreign, active, EVENT_DOWNSTREAM probes.
- * Returns 1 when at least one was removed (ready may fire), 0 when there is no foreign probe YET
- * (a waiting state: log once, DO NOT refuse, retry on the next sink event), or -1 for an invalid
- * layout (already logged and refused fail-closed). No private offset is read without the trigger. */
-static int neutralize_renderer_probes(GstPad *pad, uint64_t session) {
-  struct probeclean_candidate candidates[PCMHD_MAX_PROBES];
-  const void *visited[PCMHD_MAX_PROBES];
-  unsigned candidate_count = 0, walked = 0;
-  const char *bad = 0;
-
-  if (sizeof(void *) != 4u) {
-    bad = "private layout is 32-bit ARM only";
-    goto invalid;
-  }
-  if (!pad || !probeclean_aligned(pad) || !s.remove_probe) {
-    bad = "no sink pad or no public gst_pad_remove_probe";
-    goto invalid;
-  }
-  const unsigned char *pad_bytes = (const unsigned char *)pad;
-  uint32_t num_probes = probeclean_u32(pad_bytes + PCMHD_PAD_OFF_NUM_PROBES);
-  const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES; /* embedded, not a pointer */
-  if (num_probes < 1u || num_probes > PCMHD_MAX_PROBES)
-    { bad = "num_probes out of range"; goto invalid; }
-  if (!probeclean_aligned(list))
-    { bad = "embedded probes list misaligned"; goto invalid; }
-
-  uint16_t hook_size = probeclean_u16(list + PCMHD_HOOK_LIST_OFF_HOOK_SIZE);
-  uint8_t is_setup = list[PCMHD_HOOK_LIST_OFF_IS_SETUP];
-  void *hook = probeclean_ptr(list + PCMHD_HOOK_LIST_OFF_HOOKS);
-  if ((unsigned)hook_size < PCMHD_HOOK_SIZE_MIN || (unsigned)hook_size > PCMHD_HOOK_SIZE_MAX)
-    { bad = "hook_size out of range"; goto invalid; }
-  if ((unsigned)is_setup != 1u)
-    { bad = "is_setup not plausible"; goto invalid; }
-  if (!hook || !probeclean_aligned(hook))
-    { bad = "hooks pointer null/misaligned"; goto invalid; }
-
-  while (hook) {
-    if (walked >= num_probes || walked >= PCMHD_MAX_PROBES)
-      { bad = "probe list longer than num_probes"; goto invalid; }
-    for (unsigned i = 0; i < walked; i++)
-      if (visited[i] == hook)
-        { bad = "probe list cycle"; goto invalid; }
-    visited[walked] = hook;
-
-    const unsigned char *h = (const unsigned char *)hook;
-    void *func_raw = probeclean_ptr(h + PCMHD_HOOK_OFF_FUNC);
-    /* ARM Thumb callback pointers carry bit 0; mask it for dladdr and callback comparison. */
-    uintptr_t func = (uintptr_t)func_raw & ~(uintptr_t)1u;
-    uint32_t flags = probeclean_u32(h + PCMHD_HOOK_OFF_FLAGS);
-    uint32_t mask = flags >> PCMHD_HOOK_FLAG_USER_SHIFT;
-    unsigned long id = (unsigned long)probeclean_u32(h + PCMHD_HOOK_OFF_HOOK_ID);
-    void *next = probeclean_ptr(h + PCMHD_HOOK_OFF_NEXT);
-    if (!func || !id || (next && !probeclean_aligned(next)))
-      { bad = "hook func/id/next invalid"; goto invalid; }
-
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    int have_info = dladdr((void *)func, &info);
-    const char *module = have_info && info.dli_fname ? info.dli_fname : "?";
-    const char *symbol = have_info && info.dli_sname ? info.dli_sname : "?";
-    sink_log("session=%llu renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s flags=0x%x",
-             (unsigned long long)session, id, mask, (void *)func, module, symbol, flags);
-
-    /* Inactive hooks are logged but never removed. Our own sink probe carries mask 0x140 and is
-     * recognized by its callback; probes with other masks are downstream/ours and stay untouched. */
-    if ((flags & PCMHD_HOOK_FLAG_ACTIVE) && (mask & 0x40u) != 0
-        && func != ((uintptr_t)(void *)&on_event & ~(uintptr_t)1u)
-        && candidate_count < PCMHD_MAX_PROBES) {
-      candidates[candidate_count].id = id;
-      snprintf(candidates[candidate_count].module, sizeof(candidates[candidate_count].module),
-               "%s", module);
-      candidate_count++;
-    }
-    walked++;
-    hook = next;
-  }
-  if (walked != num_probes)
-    { bad = "probe list changed while reading"; goto invalid; }
-
-  /* The list is CLOSED: only now may a public removal mutate it. */
-  if (!candidate_count) {
-    /* Not an error: on the TV the foreign probe appeared only AFTER the first stream-start.
-     * Record that this event really reached the renderer, log once, and let the next event retry. */
-    atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed);
-    if (atomic_fetch_add_explicit(&told_no_candidates, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu no external downstream renderer probe yet; retry on next event (num_probes=%u)",
-               (unsigned long long)session, num_probes);
-    return 0;
-  }
-  for (unsigned i = 0; i < candidate_count; i++) {
-    s.remove_probe(pad, candidates[i].id);
-    sink_log("session=%llu removed renderer event probe id=%lu module=%s",
-             (unsigned long long)session, candidates[i].id, candidates[i].module);
-  }
-  atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
-  sink_log("session=%llu renderer probes neutralized count=%u",
-           (unsigned long long)session, candidate_count);
-  return 1;
-
-invalid:
-  sink_log("session=%llu probeclean layout invalid: %s",
-           (unsigned long long)session, bad ? bad : "unknown");
-  refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
-  return -1;
-}
-
-/* Harness seam: it supplies a fake that succeeds without reading a fake GstPad layout. */
-static int (*renderer_probe_neutralize)(GstPad *, uint64_t) = neutralize_renderer_probes;
-
-/* RTLD_NOLOAD never loads anything new; the plain retry covers a soname promoted before first use. */
 static void *lib(const char *soname) {
   void *h = dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
   if (!h)
@@ -704,7 +497,7 @@ static int resolve_make_locked(void) {
 }
 
 /* Same resolution scheme as make; the real create is needed even when disarmed, so forwarding is
- * unconditional. The export itself lives only in the PCMHD_HOOK branch of the Makefile. */
+ * unconditional. Both exports live only in the PCMHD_HOOK branch of the Makefile. */
 static int resolve_create_locked(void) {
   if (s.create_ready)
     return 1;
@@ -745,38 +538,6 @@ static char *new_factory_name_locked(GstElementFactory *factory) {
   return s.object_get_name ? s.object_get_name(factory) : 0;
 }
 
-/* sym_lock must be held. Resolve the function used to install OUR probes from the library handle
- * first. This is the same real function on-device, while the host harness can distinguish it from
- * the RTLD_NEXT path used by the exported interposer. Never accept our own wrapper. */
-static add_probe_fn resolve_hook_add_probe_locked(void) {
-  void *gst = lib("libgstreamer-1.0.so.0");
-  add_probe_fn fn = 0;
-  if (gst)
-    *(void **)(&fn) = dlsym(gst, "gst_pad_add_probe");
-  if (!fn || (void *)fn == (void *)&gst_pad_add_probe)
-    *(void **)(&fn) = dlsym(RTLD_NEXT, "gst_pad_add_probe");
-  if ((void *)fn == (void *)&gst_pad_add_probe)
-    fn = 0;
-  return fn;
-}
-
-/* sym_lock must be held. The interposer's forwarding path starts at RTLD_NEXT, which skips our
- * dev-only export; a fallback dlsym on the library must still reject our own symbol. */
-static add_probe_fn resolve_real_add_probe_locked(void) {
-  void *gst = lib("libgstreamer-1.0.so.0");
-  add_probe_fn fn = 0;
-  if (gst)
-    *(void **)(&fn) = dlsym(RTLD_NEXT, "gst_pad_add_probe");
-  if (!fn || (void *)fn == (void *)&gst_pad_add_probe) {
-    fn = 0;
-    if (gst)
-      *(void **)(&fn) = dlsym(gst, "gst_pad_add_probe");
-  }
-  if ((void *)fn == (void *)&gst_pad_add_probe)
-    fn = 0;
-  return fn;
-}
-
 static int resolve_probe_locked(void) {
   if (s.probe_ready)
     return 1;
@@ -797,17 +558,12 @@ static int resolve_probe_locked(void) {
   SYM(get_static_pad, "gst_element_get_static_pad");
   /* Same accessor already used for factory names; here it supplies pad= in EVENT lines. */
   SYM(object_get_name, "gst_object_get_name");
-  /* Our own probes must use the REAL add_probe, never the interposer. */
-  pthread_mutex_lock(&sym_lock);
-  s.add_probe = resolve_hook_add_probe_locked();
-  pthread_mutex_unlock(&sym_lock);
-  if (!s.add_probe) {
-    sink_log("NOT ARMED: libgstreamer has no gst_pad_add_probe");
-    return 0;
-  }
+  /* Ordinary public resolution: no interposer, no RTLD_NEXT special case. */
+  SYM(add_probe, "gst_pad_add_probe");
   SYM(remove_probe, "gst_pad_remove_probe");
   SYM(send_event, "gst_pad_send_event");
-  /* Peer injection bypasses the libpf probe that drops CAPS on our own src pad. */
+  /* The peer path lets the replacement CAPS reach the renderer without a re-entrant send from our
+   * own probe, which aborted the TV. */
   SYM(get_peer, "gst_pad_get_peer");
   SYM(copy_event, "gst_event_copy");
   SYM(segment_init, "gst_segment_init");
@@ -1131,12 +887,11 @@ static void schedule_deferred_caps(GstPad *pad, GstCaps *caps, uint64_t session)
   }
 }
 
-/* The feed may start only when the renderer is observable (libpf probe neutralized), stream-start,
- * a segment and carrier CAPS were seen at the sink, and our synthetic segment was delivered to both
- * paths. Evaluated on stream-start, segment and carrier CAPS so the gate is order-independent. */
+/* The feed may start only when stream-start, a segment and carrier CAPS were seen at the sink and
+ * our synthetic segment was delivered to both paths (peer and renderer). Evaluated on all three
+ * events so the gate is order-independent: four facts, no foreign-probe assumption. */
 static void maybe_signal_ready(uint64_t session) {
-  if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)
-      || !atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)
+  if (!atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)
       || !atomic_load_explicit(&sink_segment_seen, memory_order_relaxed)
       || !atomic_load_explicit(&carrier_caps_seen, memory_order_relaxed)
       || !atomic_load_explicit(&synthetic_segment_ok, memory_order_relaxed))
@@ -1175,51 +930,12 @@ static int on_event(GstPad *pad, void *info, void *user) {
   if (!session || session != nj_pcmhd_session_load() || !nj_pcmhd_armed_load() || !event)
     return PCMHD_PROBE_OK;
 
-  /* The TRIGGER FILE is checked/cached exactly once per session (its own atomic). Without it no
-   * private offset is read. The probe LIST is different: on the TV the first stream-start saw
-   * num_probes=1 (only our on_event), and the foreign probe appeared later. So retry the
-   * neutralization on EVERY sink event until renderer_probe_suppressed is set. */
-  int trigger_state;
-  pthread_mutex_lock(&probeclean_trigger_lock);
-  uint64_t checked = atomic_load_explicit(&probeclean_trigger_checked_session, memory_order_relaxed);
-  if (checked != session) {
-    trigger_state = probeclean_trigger_check() ? 1 : 2;
-    atomic_store_explicit(&probeclean_trigger_state, trigger_state, memory_order_relaxed);
-    atomic_store_explicit(&probeclean_trigger_checked_session, session, memory_order_relaxed);
-  } else {
-    trigger_state = atomic_load_explicit(&probeclean_trigger_state, memory_order_relaxed);
-  }
-  pthread_mutex_unlock(&probeclean_trigger_lock);
-  if (trigger_state == 0)
-    return PCMHD_PROBE_OK; /* defensive: generation reset raced the check; event is preserved */
-  if (trigger_state == 2) {
-    /* Same session, trigger already found absent and refused once: preserve the event, no feed. */
-    if (atomic_fetch_add_explicit(&probeclean_absent_refused, 1, memory_order_relaxed) == 0) {
-      sink_log("session=%llu probeclean trigger absent; no private offsets read",
-               (unsigned long long)session);
-      refuse_carrier(session, "renderer probe not neutralized: probeclean trigger absent");
-    }
-    return PCMHD_PROBE_OK;
-  }
-  if (!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)) {
-    int outcome = renderer_probe_neutralize(pad, session);
-    if (outcome < 0)
-      return PCMHD_PROBE_OK; /* invalid layout: already refused fail-closed */
-    /* outcome == 0 means NO foreign probe YET, not an error: the event is still handled below and
-     * ready stays blocked until a later retry sets renderer_probe_suppressed. */
-  }
-
-  /* A stream-start counts when the renderer probe was removed OR when the traversal proved no
-   * foreign probe existed at that instant: in the TV run that early stream-start really reached
-   * the renderer, and must not be lost just because a probe appears afterwards. */
   if (label && !strcmp(label, "stream-start")) {
-    if (atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)
-        || atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed))
-      atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed);
+    atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed);
     maybe_signal_ready(session);
     return PCMHD_PROBE_OK;
   }
-  /* A segment at the renderer is one of the five ready facts. Order no longer matters: the
+  /* A segment at the renderer is one of the four ready facts. Order no longer matters: the
    * synthetic segment is sent BEFORE the carrier CAPS. */
   if (label && !strcmp(label, "segment")) {
     atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed);
@@ -1268,11 +984,10 @@ static int on_event(GstPad *pad, void *info, void *user) {
   return PCMHD_PROBE_OK;
 }
 
-/* libpf's probe on audioresample0:src also drops sticky stream-start and segment events. Without
- * them the renderer logs "Got data flow before stream-start/segment event" and crashes in libaa.
- * Forward a COPY to the peer (send_event consumes it), and a SECOND copy directly to the saved sink
- * pad: the queue stopped these events before the renderer. The original keeps flowing so the libpf
- * probe still sees its expected state. */
+/* Without sticky events the renderer logs "Got data flow before stream-start/segment event" and
+ * crashes in libaa. Forward a COPY to the peer (send_event consumes it), and a SECOND copy directly
+ * to the saved sink pad: the queue stopped these events before the renderer. The original keeps
+ * flowing through the normal chain. */
 static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t session,
                                    const char *kind, _Atomic unsigned *told,
                                    _Atomic unsigned *told_direct) {
@@ -1377,12 +1092,10 @@ out:
   return result;
 }
 
-/* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS and sticky events
- * (probe_hook_marshal:<audioresample0:src> asked to drop item). Pushing our replacement here goes
- * through that probe and is discarded. Send copies to the PEER (the downstream sink pad) instead:
- * that path reaches the renderer. The original event is always passed through (OK) so libpf's probe
- * sees the state it expects. The data clock is carried by data-rate/clock-x4 while the negotiated
- * rate is preserved. */
+/* audioresample src pad: send copies of the sticky events and of the replacement CAPS to the PEER
+ * (the downstream sink pad) so they reach the renderer without a re-entrant send from the sink's own
+ * probe. The original event is always passed through (OK==1). The data clock is carried by
+ * data-rate/clock-x4 while the negotiated rate is preserved. */
 static int on_resample_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
   if (in_src_rewrite)
@@ -1630,59 +1343,6 @@ void nj_pcmhd_disarm(void) {
   clear_hook_log_locked(&make_logged);
   clear_hook_log_locked(&create_logged);
   pthread_mutex_unlock(&pcmhd_lock);
-}
-
-/* Dev-only interposer (Makefile PCMHD_HOOK). libpf installs an EVENT_DOWNSTREAM probe on our
- * renderer sink pad that drops our stream-start/segment/CAPS. We replace that callback with a no-op
- * but still call the REAL add_probe, so libpf receives a valid probe ID and its user_data/destroy
- * bookkeeping stays intact. Everything else is forwarded verbatim. */
-static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user) {
-  (void)pad; (void)info; (void)user;
-  return PCMHD_PROBE_OK;
-}
-
-static add_probe_fn real_add_probe(void) {
-  add_probe_fn real;
-  pthread_mutex_lock(&sym_lock);
-  if (!s.forward_add_probe)
-    s.forward_add_probe = resolve_real_add_probe_locked();
-  real = s.forward_add_probe;
-  pthread_mutex_unlock(&sym_lock);
-  return real;
-}
-
-unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,
-                                int (*callback)(GstPad *, void *, void *),
-                                void *user_data, void (*destroy_data)(void *)) {
-  uint64_t session = nj_pcmhd_session_load();
-  int suppress = 0, armed = 0;
-  GstPad *current_pad = 0;
-  uint64_t current_session = 0;
-  pthread_mutex_lock(&pcmhd_lock);
-  armed = nj_pcmhd_armed_load();
-  current_pad = probe_pad;
-  current_session = probe_session;
-  if (armed && current_session == session && session == nj_pcmhd_session_load()
-      && pad == current_pad && type == 0x40)
-    suppress = 1;
-  pthread_mutex_unlock(&pcmhd_lock);
-  add_probe_fn real = real_add_probe();
-  if (atomic_fetch_add_explicit(&told_add_probe_observe, 1, memory_order_relaxed) < 8)
-    sink_log("session=%llu add_probe observed armed=%d pad=%p current=%p type=0x%x callback=%p probe_session=%llu suppress=%d real=%p",
-             (unsigned long long)session, armed, (void *)pad, (void *)current_pad, type,
-             (void *)callback, (unsigned long long)current_session, suppress, (void *)real);
-  if (!real)
-    return 0;
-  if (suppress) {
-    /* Keep libpf's data/destroy arguments; only the callback becomes harmless. This is a dvbin-safe
-     * diagnostic: the READY gate now requires a successful probeclean enumeration instead. */
-    unsigned long id = real(pad, type, libpf_noop_probe_cb, user_data, destroy_data);
-    if (id && atomic_fetch_add_explicit(&told_probe_noop, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu suppressed libpf renderer event probe mask=0x40 callback=%p replacement id=%lu (ready requires probeclean)",
-               (unsigned long long)session, (void *)callback, id);
-    return id;
-  }
-  return real(pad, type, callback, user_data, destroy_data);
 }
 
 GstElement *gst_element_factory_make(const char *factory_name, const char *name) {

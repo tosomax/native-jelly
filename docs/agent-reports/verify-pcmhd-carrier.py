@@ -211,8 +211,12 @@ check('carrier rewrite keeps the negotiated rate and sets the data clock separat
       and 'codec-str=(string)mat' in hook
       and 'carrier_caps_override(text, sizeof(text))' in hook)
 for const, value in (('PCMHD_EVENT_PROBE_MASK', '0x140u'),
-                     ('PCMHD_PROBE_OK', '0'), ('PCMHD_PROBE_DROP', '1')):
+                     ('PCMHD_PROBE_OK', '1'), ('PCMHD_PROBE_DROP', '0')):
     check(f'hook constant {const} = {value}', re.search(rf'#define {const} {re.escape(value)}\b', hook) is not None)
+check('probe return enum matches the real GST_PAD_PROBE_OK=1 / DROP=0',
+      'GST_PAD_PROBE_DROP==0' in hook
+      and 'first_return == 1' in harness
+      and 'resample_return == 1' in harness)
 check('hook uses public event/probe accessors, no GType ABI',
       'gst_pad_probe_info_get_event' in hook
       and 'SYM(event_has_name, "gst_event_has_name")' in hook
@@ -368,7 +372,7 @@ check('synthetic segment precedes carrier CAPS on both the streaming and deferre
       and 'synthetic segment sent to peer/renderer ok=%d/%d' in hook
       and 'test_deferred_caps_path_synthesizes_segment' in harness
       and 'test_ready_requires_stream_start' in harness)
-check('ready requires five facts including stream-start after probe neutralization',
+check('ready requires four facts and the first stream-start counts unconditionally',
       'atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)' in hook
       and 'atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed)' in hook
       and 'maybe_signal_ready(session);' in hook[
@@ -378,64 +382,26 @@ check('ready requires five facts including stream-start after probe neutralizati
       and 'atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)' in hook
       and 'stream-start/segment/carrier CAPS ready; feed may start' in hook
       and 'told_ready_on_segment' not in hook
+      and 'renderer_probe_suppressed' not in hook
+      and 'first_return == 1' in harness
       and 'test_ready_requires_stream_start' in harness)
-check('libpf renderer probe is replaced by a valid no-op probe, never a zero id',
-      'unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,' in hook
-      and 'static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)' in hook
-      and 'static add_probe_fn resolve_hook_add_probe_locked(void)' in hook
-      and 's.add_probe = resolve_hook_add_probe_locked();' in hook
-      and 'static add_probe_fn resolve_real_add_probe_locked(void)' in hook
-      and 'add_probe_fn forward_add_probe;' in hook
-      and 's.forward_add_probe = resolve_real_add_probe_locked();' in hook
-      and '(void *)fn == (void *)&gst_pad_add_probe' in hook
-      and 'static pthread_mutex_t sym_lock' in hook
-      and 'real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)' in hook
-      and 'callback=%p replacement id=%lu' in hook
-      and 'ready requires probeclean' in hook
-      and 'return real(pad, type, callback, user_data, destroy_data);' in hook
-      and 'pad == current_pad && type == 0x40' in hook
-      and '-Wl,--export-dynamic-symbol=gst_pad_add_probe' in makefile
-      and 'sink_pad->ext_user == &user_marker' in harness
-      and 'ext_callback' in harness)
-check('probeclean trigger gates every private GstPad/GHook offset read',
-      '"/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"' in hook
-      and '"/tmp/nativejelly-pcmhd-probeclean"' in hook
-      and 'static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;' in hook
-      and 'static int neutralize_renderer_probes(GstPad *pad, uint64_t session)' in hook
-      and 'int outcome = renderer_probe_neutralize(pad, session);' in hook
-      and 'if (outcome < 0)' in hook
-      and 'static pthread_mutex_t probeclean_trigger_lock' in hook
-      and 'atomic_store_explicit(&probeclean_trigger_checked_session, session' in hook
-      and 'test_probeclean_trigger_absent_never_neutralizes' in harness
-      and 'test_probeclean_retries_until_foreign_probe_appears' in harness
-      and 'test_probeclean_layout_failure_fails_closed' in harness
-      and 'fake_probeclean_trigger' in harness)
-check('probeclean uses the TV 1.24.0.0 DWARF layout with runtime validation',
-      re.search(r'#define PCMHD_PAD_OFF_PROBES 104u\b', hook) is not None
-      and 'const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES' in hook
-      and 'probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES)' not in hook
-      and re.search(r'#define PCMHD_PAD_OFF_NUM_PROBES 272u\b', hook) is not None
-      and re.search(r'#define PCMHD_HOOK_OFF_HOOK_ID 16u\b', hook) is not None
-      and re.search(r'#define PCMHD_HOOK_OFF_FLAGS 20u\b', hook) is not None
-      and re.search(r'#define PCMHD_HOOK_OFF_FUNC 24u\b', hook) is not None
-      and 'num_probes < 1u' in hook
-      and 'hook_size < PCMHD_HOOK_SIZE_MIN' in hook
-      and 'probe list cycle' in hook
-      and '(flags & PCMHD_HOOK_FLAG_ACTIVE)' in hook
-      and 'dladdr((void *)func, &info)' in hook)
-check('a missing foreign probe is a retry, not a refusal; invalid layout still fails closed',
-      hook.index('s.remove_probe(pad, candidates[i].id);')
-      > hook.index('while (hook) {')
-      and 'removed renderer event probe id=%lu module=%s' in hook
-      and 'probeclean layout invalid: %s' in hook
-      and 'no external downstream renderer probe yet; retry on next event' in hook
-      and 'atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed)' in hook
-      and 'refuse_carrier(session, "no external downstream renderer probe' not in hook
-      and 'atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)' in hook)
-check('an early stream-start counts when no foreign probe existed at that event',
-      '|| atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)' in hook
-      and 'neutralize_calls == 2' in harness
-      and 'sink_stream_start_seen, memory_order_relaxed) == 1' in harness)
+check('no add_probe interposer, no private probe-layout access',
+      'unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,' not in hook
+      and 'libpf_noop_probe_cb' not in hook
+      and 'forward_add_probe' not in hook
+      and 'resolve_real_add_probe_locked' not in hook
+      and 'sym_lock' not in hook
+      and 'SYM(add_probe, "gst_pad_add_probe");' in hook
+      and 'export-dynamic-symbol=gst_pad_add_probe' not in makefile
+      and 'SYM("gst_pad_add_probe", fake_add_probe);' in harness
+      and 'fake_real_add_probe' not in harness
+      and 'ext_callback' not in harness
+      and 'test_libpf_renderer_probe_suppression' not in harness)
+check('no probeclean trigger, offsets or dladdr in the shipping hook',
+      not any(token in hook for token in ('probeclean', 'PCMHD_PAD_OFF_', 'PCMHD_HOOK_OFF_',
+                                          'PCMHD_HOOK_LIST_OFF_', 'GHook', 'dladdr',
+                                          'Dl_info', 'renderer_probe_absent_seen'))
+      and 'GST_PAD_PROBE_DROP==0' in hook)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

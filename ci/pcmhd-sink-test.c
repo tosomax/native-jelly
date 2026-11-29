@@ -1,12 +1,11 @@
 /* Host regression harness for src/pcmhd_sink.c. No GStreamer installation is needed: dlsym/dlopen
  * are link-wrapped and every public API used by the hook has a small fake. This exercises the real
- * interposer source, including its static probe/install/disarm paths. It does NOT prove libpf's
- * target callsite or LG sink semantics; the runtime CAPS handshake covers a missing callsite by
- * refusing to feed. Build/run command: ci/test-pcmhd-sink.sh (not run by the source-only lane).
+ * hook source, including its static probe/install/disarm paths. It does NOT prove LG sink
+ * semantics; the runtime CAPS handshake covers a missing callsite by refusing to feed. Build/run command: ci/test-pcmhd-sink.sh (not run by the source-only lane).
  */
 /* pcmhd_sink.c needs clock_gettime/CLOCK_MONOTONIC, which glibc only declares when
  * _GNU_SOURCE is set before the FIRST system header is included. This harness includes
- * system headers before it includes the interposer source, so define the guard here;
+ * system headers before it includes the hook source, so define the guard here;
  * the identical guard in pcmhd_sink.c remains for standalone compilation. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -64,16 +63,11 @@ struct FakeNamedObject { int refs; const char *name; };
 
 struct GstPad {
   struct FakeNamedObject named;
-  /* Our probe: installed via the real-function fake, removed by fake_remove_probe. */
+  /* The hook's probe, installed through the single fake gst_pad_add_probe. */
   int probes;
   unsigned long id;
   int (*callback)(GstPad *, void *, void *);
   void *user;
-  /* libpf's probe: installed through the interposer, kept separate so it cannot clobber ours. */
-  int ext_probes;
-  unsigned long ext_id;
-  int (*ext_callback)(GstPad *, void *, void *);
-  void *ext_user;
   GstElement *parent;
 };
 
@@ -135,37 +129,6 @@ static void base_caps(GstStructure *st, int es);
 /* Stub for the Rust export used by sink_log(); the device build writes the real event log. */
 static char hook_log_blob[8192];
 static int hook_log_calls;
-
-/* probeclean seams: the harness emulates the trigger and the neutralizer WITHOUT touching the
- * filesystem or inventing a fake GstPad/GHook private layout. The trigger check is cached once per
- * session; the neutralizer is retried on every sink event until it reports success. */
-static int probeclean_check_calls;
-static int probeclean_present = 1;
-static int neutralize_calls;
-/* 1 = a foreign probe was removed, 0 = none yet (waiting, no refusal), -1 = invalid layout. */
-static int neutralize_result = 1;
-static int neutralize_first_result = -2; /* -2 = no per-test override */
-static int fake_probeclean_trigger(void) {
-  probeclean_check_calls++;
-  return probeclean_present;
-}
-static int fake_neutralize_renderer_probes(GstPad *pad, uint64_t session) {
-  (void)pad;
-  int result = neutralize_result;
-  if (neutralize_calls == 0 && neutralize_first_result != -2)
-    result = neutralize_first_result;
-  neutralize_calls++;
-  if (result > 0)
-    atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
-  else if (result == 0) {
-    atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed);
-    if (atomic_fetch_add_explicit(&told_no_candidates, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu no external downstream renderer probe yet; retry on next event (num_probes=1)",
-               (unsigned long long)session);
-  } else
-    refuse_carrier(session, "renderer probe layout invalid; no private offsets trusted");
-  return result;
-}
 
 void nj_pcmhd_hooks_log(const char *message) {
   hook_log_calls++;
@@ -252,26 +215,6 @@ static unsigned long fake_add_probe(GstPad *pad, unsigned int mask, int (*callba
   return pad->id;
 }
 
-/* The REAL gst_pad_add_probe the interposer forwards to, distinct from the fake our hook uses. */
-static unsigned long real_add_probe_calls;
-static GstPad *last_real_add_probe_pad;
-static unsigned int last_real_add_probe_mask;
-static int (*last_real_add_probe_callback)(GstPad *, void *, void *);
-static unsigned long fake_real_add_probe(GstPad *pad, unsigned int mask,
-                                         int (*callback)(GstPad *, void *, void *),
-                                         void *user, void (*destroy)(void *)) {
-  (void)destroy;
-  real_add_probe_calls++;
-  last_real_add_probe_pad = pad;
-  last_real_add_probe_mask = mask;
-  last_real_add_probe_callback = callback;
-  pad->ext_probes++;
-  pad->ext_id = 5000 + real_add_probe_calls;
-  pad->ext_callback = callback;
-  pad->ext_user = user;
-  return pad->ext_id;
-}
-
 static void fake_remove_probe(GstPad *pad, unsigned long id) {
   assert(id == pad->id);
   if (pad->probes > 0)
@@ -290,18 +233,11 @@ static GstPad *fake_get_peer(GstPad *pad) {
 /* No pad has current caps in the harness unless a test asks for them. */
 static GstCaps *fake_get_current_caps(GstPad *pad) { (void)pad; return 0; }
 
-/* Fire our probe first, then libpf's (now a no-op) probe: both see the same event. */
+/* Nested sends re-enter the pad's own probe with the copied event. With the corrected enum the
+ * hook returns PCMHD_PROBE_OK (1) and the event continues; no second callback is involved. */
 static int fake_fire_pad_callbacks(GstPad *pad, GstEvent *event) {
   FakeProbeInfo info = { event };
-  int ret = 0;
-  if (pad->callback)
-    ret = pad->callback(pad, &info, pad->user);
-  if (pad->ext_callback) {
-    int ext_ret = pad->ext_callback(pad, &info, pad->ext_user);
-    if (ext_ret)
-      ret = ext_ret;
-  }
-  return ret;
+  return pad->callback ? pad->callback(pad, &info, pad->user) : 0;
 }
 
 static int fake_send_event(GstPad *pad, GstEvent *event) {
@@ -503,10 +439,8 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_element_get_static_pad", fake_get_static_pad);
   if (!strcmp(name, "gst_pad_get_parent")) return pad_get_parent_missing ? 0 : (void *)fake_pad_get_parent;
   SYM("gst_object_get_parent", fake_pad_get_parent);
-  /* RTLD_NEXT (glibc: (void *) -1) resolves the REAL function for our interposer; a dlsym on the
-   * gstreamer handle resolves the fake used by our own probe installation. */
-  if (!strcmp(name, "gst_pad_add_probe"))
-    return handle == (void *)-1 ? (void *)fake_real_add_probe : (void *)fake_add_probe;
+  /* One fake for the ONE public add_probe the hook resolves and uses. */
+  SYM("gst_pad_add_probe", fake_add_probe);
   SYM("gst_pad_remove_probe", fake_remove_probe);
   SYM("gst_pad_send_event", fake_send_event);
   SYM("gst_pad_get_current_caps", fake_get_current_caps);
@@ -583,19 +517,8 @@ static void reset(void) {
   appsrc_video_next = 0;
   make_calls_create = 0;
   add_probe_calls = 0;
-  real_add_probe_calls = 0;
-  last_real_add_probe_pad = 0;
-  last_real_add_probe_mask = 0;
-  last_real_add_probe_callback = 0;
   hook_log_calls = 0;
   hook_log_blob[0] = 0;
-  probeclean_check_calls = 0;
-  probeclean_present = 1;
-  neutralize_calls = 0;
-  neutralize_result = 1;
-  neutralize_first_result = -2;
-  probeclean_trigger_check = fake_probeclean_trigger;
-  renderer_probe_neutralize = fake_neutralize_renderer_probes;
   last_caps_string[0] = 0;
   make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
   property_ready_on_caps = 0;
@@ -1235,68 +1158,23 @@ static void test_audio_appsrc_caps_property(void) {
   assert(audio_appsrc.caps == 0);
 }
 
-static int libpf_probe_cb(GstPad *pad, void *info, void *user) {
-  (void)pad; (void)info; (void)user;
-  return 0;
-}
-
-static void test_libpf_renderer_probe_suppression(void) {
-  int user_marker = 7;
-  reset();
-  install_for_test();
-  GstPad *sink_pad = probe_pad; /* probe_pad becomes NULL on disarm */
-  assert(real_add_probe_calls == 0); /* our own probe used the real-function fake, not the export */
-
-  /* libpf's EVENT_DOWNSTREAM probe on the renderer gets a no-op callback but a VALID id, and its
-   * user_data/destroy arguments are passed to the real add_probe unchanged. */
-  unsigned long id = gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, &user_marker, 0);
-  assert(id != 0);
-  assert(real_add_probe_calls == 1 && last_real_add_probe_pad == sink_pad);
-  assert(last_real_add_probe_callback != libpf_probe_cb);
-  assert(sink_pad->ext_id == id && sink_pad->ext_user == &user_marker);
-  assert(sink_pad->id != 0 && sink_pad->callback != 0); /* our own probe untouched */
-  /* The interposer is dvbin-safe but diagnostic only: it cannot satisfy the ready gate. That now
-   * requires probeclean, which no add_probe call can trigger. */
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
-  assert(neutralize_calls == 0);
-  assert(strstr(hook_log_blob, "suppressed libpf renderer event probe mask=0x40 callback="));
-  assert(strstr(hook_log_blob, "replacement id="));
-  assert(strstr(hook_log_blob, "ready requires probeclean"));
-  assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, &user_marker, 0) != 0);
-  assert(count_needles(hook_log_blob, "suppressed libpf renderer event probe") == 1);
-
-  /* Another pad or another mask is forwarded verbatim (use a different pad for the other mask so
-   * the sink's own/external probe IDs are not disturbed). */
-  assert(gst_pad_add_probe(&audio_queue_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 3 && last_real_add_probe_pad == &audio_queue_pad);
-  assert(last_real_add_probe_callback == libpf_probe_cb);
-  assert(gst_pad_add_probe(&resample_element.pad, 0x200, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 4 && last_real_add_probe_mask == 0x200);
-
-  /* Once disarmed, even the same pad/mask is forwarded (no suppression outside the session). */
-  nj_pcmhd_disarm();
-  assert(gst_pad_add_probe(sink_pad, 0x40, libpf_probe_cb, 0, 0) != 0);
-  assert(real_add_probe_calls == 5 && last_real_add_probe_callback == libpf_probe_cb);
-  nj_pcmhd_disarm(); /* must not assert on the external probe id */
-}
-
 static void test_synthetic_segment_gates_ready(void) {
   GstStructure st;
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  /* Five ready facts: probe neutralized by probeclean, stream-start and segment seen at the sink,
-   * carrier CAPS seen at the sink, synthetic segment delivered. Order is segment -> CAPS. The first
-   * sink event performs the trigger-checked neutralization through the no-I/O harness seam. */
-  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(neutralize_calls == 1 && probeclean_check_calls == 1);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
+  /* Four ready facts: stream-start, segment and carrier CAPS at the sink, plus the synthetic
+   * segment delivered to both paths. The FIRST stream-start counts with no trigger or neutralizer. */
+  int first_return = invoke_event("GstEventStreamStart", &carrier_structure);
+  assert(first_return == PCMHD_PROBE_OK);
+  assert(first_return == 1); /* numeric GstPadProbeReturn: OK is 1, DROP is 0 */
   assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
   assert(ready_calls == 0); /* segment and CAPS still missing */
 
   base_caps(&st, 0);
   st.rate = 48000;
-  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
+  int resample_return = invoke_resample_event("GstEventCaps", &st);
+  assert(resample_return == PCMHD_PROBE_OK && resample_return == 1);
   assert(segment_init_calls == 1 && new_segment_calls == 2);
   assert(send_to_probe_calls >= 1 && send_to_peer_calls >= 2);
   assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=1/1"));
@@ -1322,7 +1200,6 @@ static void test_ready_requires_stream_start(void) {
   reset();
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
-  /* The first CAPS event neutralizes the probe; the interposer alone would not set the flag. */
 
   base_caps(&st, 0);
   st.rate = 48000;
@@ -1343,7 +1220,6 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   property_ready_on_caps = 1;
   install_sink_and_resample_for_test();
   assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(neutralize_calls == 1);
 
   /* The deferred thread bypasses on_resample_event: it must synthesize the segment itself. */
   struct deferred_caps *d = calloc(1, sizeof(*d));
@@ -1356,7 +1232,6 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   deferred_caps_thread(d);
   caps_in_progress = 0;
 
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
   assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
   assert(atomic_load_explicit(&sink_segment_seen, memory_order_relaxed) == 1);
   assert(atomic_load_explicit(&carrier_caps_seen, memory_order_relaxed) == 1);
@@ -1369,80 +1244,6 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
   assert(ready_calls == 1 && refused_calls == 0);
   assert(element.pad.named.refs == 1); /* only the hook's probe reference remains */
-  nj_pcmhd_disarm();
-}
-
-/* The trigger is the ONLY path to private-offset reads. With no trigger, the first sink event must
- * check once, never call the neutralizer, refuse the carrier, and never signal ready. The harness
- * fake counts calls and deliberately reads nothing, so no invented GHook layout is involved. */
-static void test_probeclean_trigger_absent_never_neutralizes(void) {
-  reset();
-  install_for_test();
-  probeclean_present = 0;
-
-  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(probeclean_check_calls == 1 && neutralize_calls == 0);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
-  assert(refused_calls == 1 && ready_calls == 0 && armed == 0);
-  assert(strstr(hook_log_blob, "probeclean trigger absent; no private offsets read"));
-  assert(strstr(hook_log_blob, "REFUSED session=1: renderer probe not neutralized"));
-  assert(!strstr(hook_log_blob, "renderer probe id="));
-
-  /* A later event in the same generation neither retries the trigger nor walks a probe list. */
-  assert(invoke_event("GstEventSegment", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(probeclean_check_calls == 1 && neutralize_calls == 0);
-  nj_pcmhd_disarm();
-}
-
-/* TV 13b3d861: the first stream-start saw num_probes=1 (only our on_event); the foreign probe
- * appeared later. A "no candidates" result is a WAIT, not a refusal, and the early stream-start
- * must still count because it really reached the renderer. The next sink event retries. */
-static void test_probeclean_retries_until_foreign_probe_appears(void) {
-  GstStructure st;
-  reset();
-  property_ready_on_caps = 1;
-  install_sink_and_resample_for_test();
-  neutralize_first_result = 0; /* first event: no foreign probe yet */
-  neutralize_result = 1;       /* next event: it appeared and was removed */
-
-  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(probeclean_check_calls == 1 && neutralize_calls == 1);
-  assert(atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed) == 1);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
-  assert(atomic_load_explicit(&sink_stream_start_seen, memory_order_relaxed) == 1);
-  assert(refused_calls == 0 && armed == 1 && ready_calls == 0);
-  assert(strstr(hook_log_blob, "no external downstream renderer probe yet; retry on next event"));
-  assert(!strstr(hook_log_blob, "REFUSED"));
-  assert(count_needles(hook_log_blob, "no external downstream renderer probe yet;") == 1);
-
-  /* The external probe is now present: the NEXT sink event retries and succeeds. */
-  assert(invoke_event("GstEventSegment", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(neutralize_calls == 2 && probeclean_check_calls == 1);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 1);
-  assert(atomic_load_explicit(&sink_segment_seen, memory_order_relaxed) == 1);
-  assert(refused_calls == 0 && ready_calls == 0); /* segment/caps/synthetic segment still missing */
-
-  /* Remaining ready facts; already suppressed, so no third neutralization. */
-  base_caps(&st, 0);
-  st.rate = 48000;
-  assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
-  assert(invoke_event("GstEventCaps", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(neutralize_calls == 2 && refused_calls == 0 && ready_calls == 1);
-  assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
-  nj_pcmhd_disarm();
-}
-
-/* An invalid private layout is the only immediate fail-closed path; the event is still preserved. */
-static void test_probeclean_layout_failure_fails_closed(void) {
-  reset();
-  install_for_test();
-  neutralize_result = -1;
-  assert(invoke_event("GstEventStreamStart", &carrier_structure) == PCMHD_PROBE_OK);
-  assert(probeclean_check_calls == 1 && neutralize_calls == 1);
-  assert(atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed) == 0);
-  assert(atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed) == 0);
-  assert(refused_calls == 1 && ready_calls == 0 && armed == 0);
-  assert(strstr(hook_log_blob, "REFUSED session=1: renderer probe layout invalid"));
   nj_pcmhd_disarm();
 }
 
@@ -1460,12 +1261,8 @@ int main(void) {
   test_audioresample_caps_via_peer();
   test_audio_appsrc_caps_property();
   test_synthetic_segment_gates_ready();
-  test_libpf_renderer_probe_suppression();
   test_ready_requires_stream_start();
   test_deferred_caps_path_synthesizes_segment();
-  test_probeclean_trigger_absent_never_neutralizes();
-  test_probeclean_retries_until_foreign_probe_appears();
-  test_probeclean_layout_failure_fails_closed();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }

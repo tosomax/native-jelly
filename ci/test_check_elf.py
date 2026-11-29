@@ -190,37 +190,35 @@ class ElfGateTests(unittest.TestCase):
     def test_the_pcm_carrier_hook_is_feature_aware(self):
         make = f"3: 00000020 64 FUNC GLOBAL DEFAULT 1 {PCMHD_MAKE}\n"
         create = f"4: 00000030 64 FUNC GLOBAL DEFAULT 1 {PCMHD_CREATE}\n"
-        add_probe = "5: 00000040 64 FUNC GLOBAL DEFAULT 1 gst_pad_add_probe\n"
         spec = defaults()
-        spec["readelf:--dyn-syms"]["output"] += make + create + add_probe
+        spec["readelf:--dyn-syms"]["output"] += make + create
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"devtriggers: {PCMHD_MAKE} hook exported", result.stdout)
         self.assertIn(f"devtriggers: {PCMHD_CREATE} hook exported", result.stdout)
-        self.assertIn("devtriggers: gst_pad_add_probe hook exported", result.stdout)
 
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "0"})
         self.assertNotEqual(result.returncode, 0, "a release artifact must not carry the hooks")
         self.assertIn("non-devtriggers build must not define/import", result.stdout)
 
         spec = defaults()
-        spec["readelf:--dyn-syms"]["output"] += add_probe
+        spec["readelf:--dyn-syms"]["output"] += create
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "a devtriggers artifact must export both hooks")
         self.assertIn("not present exactly once", result.stdout)
 
-        # One interposer alone is not enough: libpf may use either callsite.
+        # One factory wrapper alone is not enough: libpf may use either callsite.
         for missing, present in [("make", create), ("create", make)]:
             with self.subTest(missing=missing):
                 spec = defaults()
-                spec["readelf:--dyn-syms"]["output"] += present + add_probe
+                spec["readelf:--dyn-syms"]["output"] += present
                 result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
                 self.assertNotEqual(result.returncode, 0, "the other interposer was not required")
                 self.assertIn("not present exactly once", result.stdout)
 
         spec = defaults()
         spec["readelf:--dyn-syms"]["output"] += (
-            f"3: 00000020 64 FUNC GLOBAL DEFAULT UND {PCMHD_MAKE}\n" + create + add_probe
+            f"3: 00000020 64 FUNC GLOBAL DEFAULT UND {PCMHD_MAKE}\n" + create
         )
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "an import is not an interposer")
@@ -228,7 +226,7 @@ class ElfGateTests(unittest.TestCase):
 
         spec = defaults()
         spec["readelf:--dyn-syms"]["output"] += (
-            make + f"4: 00000030 64 FUNC GLOBAL DEFAULT UND {PCMHD_CREATE}\n" + add_probe
+            make + f"4: 00000030 64 FUNC GLOBAL DEFAULT UND {PCMHD_CREATE}\n"
         )
         result = self.run_gate(spec, extra_env={"PCMHD_HOOK": "1"})
         self.assertNotEqual(result.returncode, 0, "an imported create is not an interposer")
@@ -327,8 +325,6 @@ class PcmhdSourceContractTests(unittest.TestCase):
         # Both factory symbols are resolved only by the interposers; the harness supplies its own
         # fake real functions for them, outside the SYM() probe-symbol table. gst_pad_get_parent is
         # likewise handled by a direct if() so the harness can make it absent (macro case).
-        # gst_pad_add_probe is faked through a direct handle check in __wrap_dlsym (RTLD_NEXT).
-        fakes.add("gst_pad_add_probe")
         self.assertEqual(resolved - {PCMHD_MAKE, PCMHD_CREATE, "gst_pad_get_parent"}, fakes)
         self.assertFalse(fakes - resolved)
         self.assertNotIn("g_type_instance_get_class", resolved)
@@ -511,8 +507,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         engine = (ROOT / "rust-modules/src/player/engine.rs").read_text()
-        # The rewrite runs on the audioresample SRC pad but sends to its PEER: libpf's probe on
-        # that same pad drops pushed CAPS, and sending into the sink pad from its own probe aborts.
+        # The rewrite runs on the audioresample SRC pad but sends to its PEER: sending into the sink
+        # pad from its own probe re-enters that probe and aborts the TV.
         self.assertIn("#define PCMHD_SRC_PROBE_MASK 0x40u", hook)
         self.assertIn("#define PCMHD_SRC_PROBES_MAX 4", hook)
         self.assertIn('SYM(get_peer, "gst_pad_get_peer")', hook)
@@ -552,7 +548,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("deferred carrier caps sent rate=%d ok=%d", hook)
         self.assertIn("s.object_ref(pad);", hook)
         sink_start = hook.index("static int on_event(GstPad *pad, void *info, void *user) {")
-        self.assertNotIn("s.send_event", hook[sink_start:hook.index("/* libpf's probe on audioresample0:src")])
+        self.assertNotIn("s.send_event", hook[sink_start:hook.index("static void forward_sticky_to_peer(")])
         self.assertIn("schedule_deferred_caps(pad, caps, session);", hook[sink_start:start])
         self.assertIn("nj_pcmhd_sink_ready(session);", hook)
         # Rewritten CAPS keeps the negotiated rate and adds the carrier fields.
@@ -691,7 +687,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("send_synthetic_segment(src, d->session, d->rate)", deferred)
         self.assertIn("deferred carrier: synthetic segment not delivered", deferred)
         sink_start = hook.index("static int on_event(GstPad *pad, void *info, void *user) {")
-        sink_end = hook.index("/* libpf's probe on audioresample0:src", sink_start)
+        sink_end = hook.index("/* audioresample src pad:", sink_start)
         sink = hook[sink_start:sink_end]
         self.assertIn("atomic_store_explicit(&carrier_caps_seen, 1, memory_order_relaxed)", sink)
         self.assertIn("atomic_store_explicit(&sink_segment_seen, 1, memory_order_relaxed)", sink)
@@ -701,7 +697,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         stream_end = sink.index("/* A segment at the renderer", stream_start)
         self.assertIn("maybe_signal_ready(session);", sink[stream_start:stream_end])
         ready_helper = hook[hook.index("static void maybe_signal_ready("):sink_start]
-        for flag in ("renderer_probe_suppressed", "sink_stream_start_seen", "sink_segment_seen",
+        for flag in ("sink_stream_start_seen", "sink_segment_seen",
                      "carrier_caps_seen", "synthetic_segment_ok"):
             self.assertIn(f"atomic_load_explicit(&{flag}, memory_order_relaxed)", ready_helper)
         self.assertIn("stream-start/segment/carrier CAPS ready; feed may start", ready_helper)
@@ -719,125 +715,44 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("static GstEvent *fake_event_new_segment(const void *segment)", harness)
         self.assertIn('stream-start/segment/carrier CAPS ready; feed may start', harness)
 
-    def test_libpf_renderer_event_probe_is_suppressed(self):
+    def test_probe_return_enum_matches_real_gstreamer(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        self.assertIn("#define PCMHD_PROBE_OK 1", hook)
+        self.assertIn("#define PCMHD_PROBE_DROP 0", hook)
+        self.assertNotIn("#define PCMHD_PROBE_OK 0", hook)
+        self.assertNotIn("#define PCMHD_PROBE_DROP 1", hook)
+        self.assertIn("GST_PAD_PROBE_DROP==0", hook)
+        # The harness asserts the NUMERIC return, not just the macro: 1 (OK), never 0 (DROP).
+        self.assertIn("first_return == 1", harness)
+        self.assertIn("resample_return == 1", harness)
+
+    def test_no_add_probe_interposer_or_private_layout(self):
         hook = (ROOT / "src/pcmhd_sink.c").read_text()
         harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
         makefile = (ROOT / "Makefile").read_text()
-        self.assertIn("unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,", hook)
-        self.assertIn("static int libpf_noop_probe_cb(GstPad *pad, void *info, void *user)", hook)
-        self.assertIn("static add_probe_fn resolve_hook_add_probe_locked(void)", hook)
-        self.assertIn("s.add_probe = resolve_hook_add_probe_locked();", hook)
-        self.assertIn("static add_probe_fn resolve_real_add_probe_locked(void)", hook)
-        self.assertIn("static pthread_mutex_t sym_lock", hook)
-        self.assertIn('(void *)fn == (void *)&gst_pad_add_probe', hook)
-        self.assertIn("static add_probe_fn real_add_probe(void)", hook)
-        self.assertIn("add_probe_fn forward_add_probe;", hook)
-        self.assertIn("s.forward_add_probe = resolve_real_add_probe_locked();", hook)
-        self.assertIn("pthread_mutex_lock(&pcmhd_lock)",
-                      hook[hook.rindex("unsigned long gst_pad_add_probe("):hook.rindex("GstElement *gst_element_factory_make(")])
-        self.assertIn("pad == current_pad && type == 0x40", hook)
-        self.assertIn("real(pad, type, libpf_noop_probe_cb, user_data, destroy_data)", hook)
-        self.assertIn("callback=%p replacement id=%lu", hook)
-        self.assertIn("ready requires probeclean", hook)
-        self.assertIn("told_probe_noop", hook)
-        self.assertNotIn("if (id && atomic_fetch_add_explicit(&renderer_probe_suppressed", hook)
-        self.assertIn("return real(pad, type, callback, user_data, destroy_data);", hook)
-        self.assertIn("-Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
-        self.assertIn("test_libpf_renderer_probe_suppression", harness)
-        self.assertIn("static unsigned long fake_real_add_probe(", harness)
-        self.assertIn("ext_callback", harness)
-        self.assertIn("ext_id", harness)
-        self.assertIn("handle == (void *)-1 ? (void *)fake_real_add_probe", harness)
-        self.assertIn("GstPad *sink_pad = probe_pad;", harness)
-        self.assertIn("sink_pad->ext_user == &user_marker", harness)
-        self.assertIn("last_real_add_probe_callback != libpf_probe_cb", harness)
-        self.assertIn("last_real_add_probe_mask == 0x200", harness)
-
-    def test_probeclean_is_trigger_gated_and_validates_the_real_layout(self):
-        hook = (ROOT / "src/pcmhd_sink.c").read_text()
-        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
-        # Two app-scoped trigger paths; without either, no private offset is read.
-        self.assertIn('"/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean"', hook)
-        self.assertIn('"/tmp/nativejelly-pcmhd-probeclean"', hook)
-        self.assertIn("static int (*probeclean_trigger_check)(void) = probeclean_trigger_file;", hook)
-        # Offsets from the TV's real libgstreamer 1.24.0.0 DWARF (30 GHook/GstPad facts).
-        for define, value in (
-            ("PCMHD_PAD_OFF_PROBES", "104u"), ("PCMHD_PAD_OFF_NUM_PROBES", "272u"),
-            ("PCMHD_HOOK_LIST_OFF_HOOK_SIZE", "4u"), ("PCMHD_HOOK_LIST_OFF_IS_SETUP", "6u"),
-            ("PCMHD_HOOK_LIST_OFF_HOOKS", "8u"), ("PCMHD_HOOK_OFF_NEXT", "4u"),
-            ("PCMHD_HOOK_OFF_HOOK_ID", "16u"), ("PCMHD_HOOK_OFF_FLAGS", "20u"),
-            ("PCMHD_HOOK_OFF_FUNC", "24u"), ("PCMHD_HOOK_FLAG_ACTIVE", "1u"),
-            ("PCMHD_HOOK_FLAG_USER_SHIFT", "4u"),
-        ):
-            self.assertIn(f"#define {define} {value}", hook)
-        self.assertIn("static int neutralize_renderer_probes(GstPad *pad, uint64_t session)", hook)
-        self.assertIn("const unsigned char *list = pad_bytes + PCMHD_PAD_OFF_PROBES", hook)
-        self.assertNotIn("probeclean_ptr(pad_bytes + PCMHD_PAD_OFF_PROBES)", hook)
-        self.assertIn("static int (*renderer_probe_neutralize)(GstPad *, uint64_t)",
-                      hook)
-        # Runtime validation before any private read, and a bounded/cycle-checked walk.
-        for needle in ("num_probes < 1u", "num_probes > PCMHD_MAX_PROBES",
-                       "hook_size < PCMHD_HOOK_SIZE_MIN", "hook_size > PCMHD_HOOK_SIZE_MAX",
-                       "is_setup != 1u", "probeclean_aligned(list)",
-                       "probe list cycle", "walked >= num_probes", "walked != num_probes",
-                       "hook func/id/next invalid", "sizeof(void *) != 4u"):
-            self.assertIn(needle, hook, f"missing layout guard: {needle}")
-        # Inactive hooks are logged but skipped; only foreign EVENT_DOWNSTREAM hooks are candidates.
-        self.assertIn("(flags & PCMHD_HOOK_FLAG_ACTIVE) && (mask & 0x40u) != 0", hook)
-        self.assertIn("func != ((uintptr_t)(void *)&on_event & ~(uintptr_t)1u)", hook)
-        self.assertIn("dladdr((void *)func, &info)", hook)
-        self.assertIn("renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s", hook)
-        # All removals happen AFTER the walk closes, never while mutating the traversed list.
-        walk = hook.index("while (hook) {")
-        remove = hook.index("s.remove_probe(pad, candidates[i].id);")
-        self.assertGreater(remove, walk)
-        self.assertIn("The list is CLOSED: only now may a public removal mutate it.", hook)
-        self.assertIn("removed renderer event probe id=%lu module=%s", hook)
-        # "No candidates" is a WAIT, not a refusal; an invalid layout still refuses immediately.
-        self.assertIn("no external downstream renderer probe yet; retry on next event", hook)
-        self.assertIn("atomic_store_explicit(&renderer_probe_absent_seen, 1, memory_order_relaxed)",
-                      hook)
-        self.assertNotIn('refuse_carrier(session, "no external downstream renderer probe',
-                         hook)
-        self.assertIn("probeclean layout invalid: %s", hook)
-        self.assertIn('"renderer probe layout invalid; no private offsets trusted"', hook)
-        self.assertIn("return -1;", hook)
-        # The TRIGGER FILE is checked once per session; the NEUTRALIZER is retried each event.
-        self.assertIn("static pthread_mutex_t probeclean_trigger_lock", hook)
-        self.assertIn("atomic_store_explicit(&probeclean_trigger_checked_session, session", hook)
-        on_event = hook[hook.index("static int on_event(GstPad *pad, void *info, void *user) {"):
-                        hook.index("/* pcmhd_lock must be held. get_static_pad")]
-        self.assertIn("pthread_mutex_lock(&probeclean_trigger_lock);", on_event)
-        self.assertIn("pthread_mutex_unlock(&probeclean_trigger_lock);", on_event)
-        self.assertIn("int outcome = renderer_probe_neutralize(pad, session);", on_event)
-        self.assertIn("if (outcome < 0)", on_event)
-        self.assertIn("!atomic_load_explicit(&renderer_probe_suppressed, memory_order_relaxed)",
-                      on_event)
-        neutralize_at = on_event.index("renderer_probe_neutralize(pad, session)")
-        self.assertLess(neutralize_at, on_event.index('!strcmp(label, "stream-start")'))
-        self.assertLess(neutralize_at, on_event.index("state = is_our_pcm(caps);"))
-        # An early, genuine stream-start counts even when no foreign probe existed yet.
-        stream_branch = on_event[on_event.index('if (label && !strcmp(label, "stream-start"))'):
-                                 on_event.index("/* A segment at the renderer")]
-        self.assertIn("atomic_load_explicit(&renderer_probe_absent_seen, memory_order_relaxed)",
-                      stream_branch)
-        self.assertIn("atomic_store_explicit(&sink_stream_start_seen, 1, memory_order_relaxed)",
-                      stream_branch)
-        # The harness emulates the trigger without filesystem I/O or a fake private layout.
-        self.assertIn("static int probeclean_check_calls;", harness)
-        self.assertIn("static int probeclean_present = 1;", harness)
-        self.assertIn("probeclean_trigger_check = fake_probeclean_trigger;", harness)
-        self.assertIn("renderer_probe_neutralize = fake_neutralize_renderer_probes;", harness)
-        fake = harness[harness.index("static int fake_probeclean_trigger(void)"):
-                       harness.index("void nj_pcmhd_hooks_log(")]
-        self.assertNotIn("fopen", fake)
-        self.assertIn("test_probeclean_trigger_absent_never_neutralizes", harness)
-        self.assertIn("test_probeclean_retries_until_foreign_probe_appears", harness)
-        self.assertIn("test_probeclean_layout_failure_fails_closed", harness)
-        self.assertIn("neutralize_calls == 0", harness)
-        self.assertIn("neutralize_first_result = 0;", harness)
-        self.assertIn("neutralize_calls == 2", harness)
-        self.assertIn("renderer_probe_absent_seen, memory_order_relaxed) == 1", harness)
+        # The only exports are the two factory wrappers.
+        self.assertNotIn("unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,", hook)
+        self.assertNotIn("libpf_noop_probe_cb", hook)
+        self.assertNotIn("forward_add_probe", hook)
+        self.assertNotIn("resolve_real_add_probe_locked", hook)
+        self.assertNotIn("sym_lock", hook)
+        self.assertNotIn("told_add_probe_observe", hook)
+        self.assertNotIn("told_probe_noop", hook)
+        self.assertNotIn("export-dynamic-symbol=gst_pad_add_probe", makefile)
+        # Public resolution only, one fake for our own probes.
+        self.assertIn('SYM(add_probe, "gst_pad_add_probe");', hook)
+        self.assertIn('SYM("gst_pad_add_probe", fake_add_probe);', harness)
+        self.assertNotIn("fake_real_add_probe", harness)
+        self.assertNotIn("ext_callback", harness)
+        self.assertNotIn("test_libpf_renderer_probe_suppression", harness)
+        self.assertNotIn("libpf_probe_cb", harness)
+        # No trigger file, no GstPad/GHook offsets, no dladdr, no renderer-probe flag.
+        for forbidden in ("probeclean", "PCMHD_PAD_OFF_", "PCMHD_HOOK_OFF_",
+                          "PCMHD_HOOK_LIST_OFF_", "GHook", "dladdr", "Dl_info",
+                          "renderer_probe_suppressed", "renderer_probe_absent_seen"):
+            self.assertNotIn(forbidden, hook, f"forbidden in hook: {forbidden}")
+            self.assertNotIn(forbidden, harness, f"forbidden in harness: {forbidden}")
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
@@ -868,7 +783,7 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("ifneq ($(filter 1,$(PCMHD_HOOK)),)", makefile)
         self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_make", makefile)
         self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_element_factory_create", makefile)
-        self.assertIn("SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_pad_add_probe", makefile)
+        self.assertNotIn("export-dynamic-symbol=gst_pad_add_probe", makefile)
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()
         feed = (ROOT / "rust-modules/src/ff.rs").read_text()
         self.assertIn("timing.supported()", carrier)
@@ -893,8 +808,7 @@ class PcmhdLdflagExpansionTests(unittest.TestCase):
     """
 
     FLAGS = ["-Wl,--export-dynamic-symbol=gst_element_factory_make",
-             "-Wl,--export-dynamic-symbol=gst_element_factory_create",
-             "-Wl,--export-dynamic-symbol=gst_pad_add_probe"]
+             "-Wl,--export-dynamic-symbol=gst_element_factory_create"]
 
     @staticmethod
     def _split_args(text):

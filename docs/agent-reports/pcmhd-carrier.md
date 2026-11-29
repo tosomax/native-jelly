@@ -756,130 +756,41 @@ Il segnale di prontezza è ora subordinato a un ordine preciso:
 
 Invariati: primer Rust, caps di `audio-app-es`, deferred send e il resto del percorso CAPS.
 
-### Aggiornamento alla revisione `dts-pcm-libpf-probe` (correzione prima della build)
+### Causa radice finale: enum `GstPadProbeReturn` invertito
 
-Il log GStreamer ha mostrato che anche le copie inviate direttamente a `lgaudiorender0:sink`
-finiscono in `probe_hook_marshal ... asked to drop item`: `gst_pad_send_event=1` significa solo
-"nessun errore", non "evento consumato dal renderer". La probe droppante è di **libpf**, non del
-plugin LG (`gst-inspect` del plugin non mostra probe).
+Il build TV `79f608f2` ha mostrato una sola probe sul pad, `id=1`, con callback `nativejelly`:
+**non esisteva alcuna probe esterna**. L'intera ipotesi della "probe di libpf che droppa
+stream-start/segment/CAPS" era un errore di lettura del log. La causa reale è che il codice
+definiva `PCMHD_PROBE_OK 0` e `PCMHD_PROBE_DROP 1`, mentre l'enum reale di GStreamer è:
 
-Due correzioni:
+- `GST_PAD_PROBE_DROP == 0`
+- `GST_PAD_PROBE_OK == 1`
 
-1. **Interposizione di `gst_pad_add_probe`**: esportata solo con `PCMHD_HOOK`. Quando il carrier è
-   armato e la chiamata riguarda esattamente `probe_pad` con maschera `0x40`
-   (EVENT_DOWNSTREAM, la stessa usata da libpf), la probe di libpf non viene installata: log once
-   `session=N suppressed libpf renderer event probe mask=0x40 callback=%p`. Ogni altra chiamata è
-   inoltrata alla vera funzione risolta con `RTLD_NEXT`, senza ricorsione: le nostre probe usano la
-   funzione reale e non si auto-sopprimono.
-2. **Ordine sticky → CAPS**: il segmento sintetico viene ora inviato **prima** della CAPS carrier
-   (prima al renderer, poi al peer); se uno dei due invii fallisce, non viene inviata la CAPS e il
-   fail-closed scatta con evento originale preservato. Lo storage opaco del segmento è
-   `_Alignas(8) unsigned char[128]` (contiene `guint64`), zero-init e `gst_segment_init(..., TIME)`.
+Ogni `return PCMHD_PROBE_OK;` delle nostre probe restituiva quindi **0**, che GStreamer interpreta
+come `DROP`: le nostre callback eliminavano tutti gli eventi, e il comportamento sembrava una probe
+altrui. I valori sono stati corretti a `PCMHD_PROBE_OK 1` / `PCMHD_PROBE_DROP 0`; l'harness verifica
+esplicitamente che `on_event` e `on_resample_event` ritornino **numericamente 1**, non solo la macro.
 
-Il ready non richiede più un segment dopo le CAPS: scatta quando sono presenti tutti e quattro i
-fatti — `renderer_probe_suppressed`, `sink_segment_seen`, `carrier_caps_seen`,
-`synthetic_segment_ok` — valutati su entrambi gli eventi. Log once:
-`session=N stream-start/segment/carrier CAPS ready; feed may start`. Il segment upstream non viene
-rinoltrato dopo quello sintetico. Primer, caps di `audio-app-es` e deferred send invariati.
+### Design finale (dopo la pulizia)
 
-### Aggiornamento finale (dopo il NO-GO di `49ba711`): fallback deferred, no-op probe e cinque fatti ready
+- Nessun interpositore `gst_pad_add_probe`, nessuna callback no-op, nessun `RTLD_NEXT`/forward-cache,
+  nessuna diagnostica `add_probe`. Le nostre probe usano la normale `gst_pad_add_probe` risolta con
+  `dlsym` dall'handle di `libgstreamer-1.0.so.0`; il Makefile esporta solo
+  `gst_element_factory_make` e `gst_element_factory_create`.
+- Nessun trigger `probeclean`, nessun offset privato di `GstPad`/`GHookList`/`GHook`, nessun
+  `dladdr`, nessun flag `renderer_probe_suppressed` o `renderer_probe_absent_seen`: le ipotesi su
+  una probe esterna e sulla lista di hook sono state interamente rimosse.
+- Il ready richiede **quattro** fatti: `sink_stream_start_seen`, `sink_segment_seen`,
+  `carrier_caps_seen` e `synthetic_segment_ok`. Il primo `stream-start` conta subito, senza trigger
+  o neutralizzazione; `on_event` chiama `maybe_signal_ready()` su stream-start, segment e CAPS
+  carrier.
+- Invariati e mantenuti: forwarding di `stream-start`/`segment` al peer **e** direttamente al sink
+  pad, segmento sintetico inviato **prima** della CAPS carrier (renderer poi peer, con lock dedicato
+  e un solo invio per sessione), percorso deferred per le CAPS quando il probe arriva tardi,
+  reference/lock/guard di generazione, primer Rust di 98304 B e caps di `audio-app-es`.
+- Il fail-closed resta per caps inattese, proprietà `pcm-multi-ch` non vera, segmento sintetico non
+  consegnato e invio della CAPS rifiutato. L'evento originale viene sempre preservato (`OK==1`).
 
-La review ha trovato un percorso che non passava da `on_resample_event`: `install_locked()` può
-trovare le CAPS già correnti sul pad e avviare `deferred_caps_thread()`, che inviava la CAPS carrier
-senza generare il segmento — `synthetic_segment_ok` restava 0 e il ready non arrivava mai.
-
-Correzioni:
-
-- `src_probe_pad_ref(session)` prende, sotto `pcmhd_lock`, una reference al primo src probe della
-  sessione. `deferred_caps_thread()` la usa per chiamare `send_synthetic_segment()` **prima** di
-  costruire/inviare la CAPS carrier; se manca il src pad o il segmento non riesce, scatta il
-  fail-closed e nessuna CAPS viene inviata.
-- `send_synthetic_segment()` è protetto da `synthetic_lock`: deferred thread e callback di streaming
-  non possono doppiare l'invio. `renderer_pad_ref(session)` restituisce una reference al sink pad
-  sotto lock, usata anche da `forward_sticky_to_peer()`; il riferimento è rilasciato dopo l'invio.
-- La risoluzione della vera `gst_pad_add_probe` è protetta da `sym_lock` e rigetta il caso in cui
-  `dlsym` restituisca il nostro wrapper.
-- La probe di libpf non viene più soppressa restituendo 0: viene sostituita da una probe no-op che
-  ritorna sempre `GST_PAD_PROBE_OK`, passando `user_data`/`destroy_data` originali alla vera
-  `gst_pad_add_probe`. Così libpf riceve un ID valido e la distruzione dei dati resta corretta; il
-  flag `renderer_probe_suppressed` è impostato solo se l'ID è nonzero, e il log riporta
-  `suppressed ... replacement id=<id>`. La maschera `0x40` è verificata nel callsite
-  `UriSWDecPlayer::addEventProbe` (disassembly: `movs r1,#0x40`).
-- Il ready richiede ora **cinque** fatti: `renderer_probe_suppressed`, `sink_stream_start_seen`
-  (solo dopo la neutralizzazione della probe), `sink_segment_seen`, `carrier_caps_seen` e
-  `synthetic_segment_ok`. Viene valutato su stream-start, segment e CAPS state=2; log once
-  `session=N stream-start/segment/carrier CAPS ready; feed may start`.
-- Le CAPS carrier continuano a seguire il segmento sintetico: **segment → CAPS → ready → feed**.
-  Se `gst_event_new_segment()` crea l'evento per il peer ma `gst_pad_get_peer()` fallisce, l'evento
-  viene rilasciato con `gst_mini_object_unref()` per evitare il leak.
-
-L'harness distingue ora la probe propria da quella esterna di libpf (ID/callback/user separati),
-verifica la no-op con ID valido, il percorso deferred, l'ordine stream-start→segment→CAPS e che il
-ready non arrivi senza stream-start.
-
-### Aggiornamento `pcmhd-probe-ident`: trigger check one-shot, neutralizzazione ritentata fino al successo
-
-**Evidenza TV che ha richiesto questo cambio**: il wrapper `gst_pad_add_probe` è stato chiamato una
-sola volta durante `dvbin`, con `pad=NULL` e `type=0x72`. La probe che droppa `stream-start`,
-`segment` e CAPS su `lgaudiorender0:sink` **non** passa quindi da quell'interpositore: va enumerata
-direttamente sulla lista di probe del pad. L'interpositore resta (è innocuo e serve a `dvbin`), ma
-**non** più imposta `renderer_probe_suppressed`: il ready dipende ora solo da una neutralizzazione
-riuscita.
-
-Il trigger è un file opzionale, app-scoped, `/tmp/com.sostk.nativejelly.debug/nativejelly-pcmhd-probeclean`
-con fallback `/tmp/nativejelly-pcmhd-probeclean`. **Senza il trigger nessun offset privato viene
-letto**: il FILE viene controllato e cachato una sola volta per sessione (`probeclean_trigger_checked_session`,
-con mutex dedicato e risultato in `probeclean_trigger_state`) alla prima event probe che raggiunge
-il sink, subito dopo i controlli di sessione/armed/event e **prima** di gestire `stream-start`,
-`segment` o CAPS. Il mutex evita che un evento concorrente salti la propria gestione mentre il
-primo è ancora dentro `fopen()`. Se il trigger manca, la C fa fail-closed una sola volta
-(`REFUSED ... renderer probe not neutralized: probeclean trigger absent`) e ripristina l'evento
-con `OK`.
-
-La lista delle probe, al contrario, **non** è one-shot: il test TV `13b3d861` ha mostrato che al
-primo `stream-start` c'era solo la nostra `on_event` (`num_probes=1`, id=1, mask=0x3140) e che la
-probe esterna è apparsa **dopo**. Quindi, con trigger presente, `renderer_probe_neutralize()` viene
-chiamato a **ogni** evento del sink finché `renderer_probe_suppressed` non diventa 1. Un esito
-"nessun candidato" è un'**attesa**, non un errore: non scatta `refuse_carrier`, viene loggato una
-sola volta (`no external downstream renderer probe yet; retry on next event`) e l'evento continua a
-essere gestito normalmente. Solo un layout invalido è fail-closed immediato.
-
-Gli offset sono presi dal **DWARF reale di libgstreamer 1.24.0.0 della TV** (32-bit ARM), non da
-header upstream:
-
-| struct | campo | offset | nota |
-|---|---|---|---|
-| `_GstPad` (size 304) | `probes` (`GHookList` incorporata) | 104 | lista probe del pad |
-| `_GstPad` | `num_probes` (`guint`) | 272 | 1..64 |
-| `_GHookList` (size 28) | `hook_size` (`guint16`) | 4 | 32..512 |
-| `_GHookList` | `is_setup` (`guint8`) | 6 | deve essere 1 |
-| `_GHookList` | `hooks` (`GHook*`) | 8 | nonnull, allineato ≥4 |
-| `_GHook` (size 32) | `next` | 4 | allineato ≥4 o NULL |
-| `_GHook` | `hook_id` (`gulong`) | 16 | nonzero |
-| `_GHook` | `flags` (`guint`) | 20 | `G_HOOK_FLAG_ACTIVE=1`; `mask = flags >> G_HOOK_FLAG_USER_SHIFT(4)` |
-| `_GHook` | `func` | 24 | `dladdr((void*)((uintptr_t)func & ~1u), &Dl_info)` (Thumb) |
-
-La validazione runtime blocca tutto prima di leggere la lista: target a 32 bit, `num_probes` 1..64,
-puntatori allineati almeno 4, `hook_size` 32..512, `is_setup==1`, `hooks` nonnull. La traversata ha
-limite 64, rileva cicli tramite puntatori già visitati, richiede `walked == num_probes` (lista
-stabile) e valida ogni hook (`func`/`hook_id` nonzero, `next` allineato o NULL). Ogni hook viene
-loggato con `session=N renderer probe id=%lu mask=0x%x callback=%p module=%s symbol=%s` (modulo e
-simbolo da `dladdr`, `?` se sconosciuti).
-
-**Gli hook senza `G_HOOK_FLAG_ACTIVE` (`flags & 1 == 0`) vengono solo loggati e non rimossi.** Sono
-candidati alla rimozione solo gli hook attivi con `(mask & 0x40) != 0` (EVENT_DOWNSTREAM) e callback
-diverso dalla nostra `on_event`: le probe nostre e quelle downstream con maschera diversa restano
-intatte. **Tutti gli ID candidati vengono raccolti durante la traversata**; la lista viene chiusa e
-solo dopo si chiama la pubblica `gst_pad_remove_probe()` per ciascun ID, loggando
-`removed renderer event probe id=%lu module=%s`: la lista non viene mai mutata mentre viene letta.
-
-Se almeno una probe è stata rimossa, `renderer_probe_suppressed=1` e il ready può scattare (con gli
-altri quattro fatti). Se non c'è ancora nessuna probe esterna downstream, il flag
-`renderer_probe_absent_seen=1` registra che quell'evento ha raggiunto davvero il renderer: uno
-`stream-start` precoce valido viene così conteggiato (`sink_stream_start_seen`) anche se la probe
-compare dopo. Il ready resta comunque bloccato finché una ritentativa non imposta
-`renderer_probe_suppressed`. Il layout invalido resta un caso a parte, loggato come
-`probeclean layout invalid: ...` con fail-closed immediato. L'harness host non crea il trigger:
-sostituisce le due funzioni con fake che non fanno I/O e non inventano layout finti, e verifica che
-senza trigger la neutralizzazione non venga mai chiamata, che un "nessun candidato" venga ritentato
-e che un layout invalido rifiuti.
+L'harness host non ha più fake per probe esterne né trigger: usa una sola `fake_add_probe` e verifica
+il ritorno numerico 1. I gate `ci/test_check_elf.py` e `verify-pcmhd-carrier.py` vietano esplicitamente
+l'interpositore, gli offset privati e i vecchi valori dell'enum.
