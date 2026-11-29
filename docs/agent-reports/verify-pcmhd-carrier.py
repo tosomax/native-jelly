@@ -178,11 +178,21 @@ check('audioresample CAPS goes to the peer; the sink CAPS is delivered by a defe
       and 's.object_ref(pad);' in hook
       and 'deferred carrier caps sent rate=%d ok=%d' in hook
       and 'SYM(get_peer, "gst_pad_get_peer")' in hook
+      and 'SYM(copy_event, "gst_event_copy")' in hook
       and 'gst_pad_push_event' not in hook
       and 'GstPad *peer = s.get_peer(pad);' in hook
       and 'int ok = s.send_event(peer, sent);' in hook
       and 's.object_unref(peer)' in hook
       and 'audioresample caps via peer rate=%d ok=%d' in hook)
+check('stream-start and segment copies are forwarded to the peer before data flow',
+      'static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t session,' in hook
+      and 'GstEvent *copy = s.copy_event(event);' in hook
+      and 's.event_has_name(event, "GstEventStreamStart")' in hook
+      and 's.event_has_name(event, "GstEventSegment")' in hook
+      and 'forwarded %s to audioresample peer ok=%d' in hook
+      and 'static GstEvent *fake_event_copy(const GstEvent *event)' in harness
+      and 'forwarded stream-start to audioresample peer ok=1' in harness
+      and 'forwarded segment to audioresample peer ok=0' in harness)
 check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
       'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
       and 'rate=(int)%d' in hook

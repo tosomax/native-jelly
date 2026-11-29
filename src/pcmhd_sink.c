@@ -98,6 +98,8 @@ typedef int (*send_event_fn)(GstPad *, GstEvent *);
 /* libpf has a probe on audioresample0:src that drops CAPS. Sending to the PEER (a sink pad)
  * bypasses that probe and reaches the normal chain. */
 typedef GstPad *(*pad_get_peer_fn)(GstPad *);
+/* Sticky events must be COPIED: gst_pad_send_event consumes the event it is given. */
+typedef GstEvent *(*event_copy_fn)(const GstEvent *);
 typedef GstEvent *(*event_new_caps_fn)(GstCaps *);
 typedef void (*event_parse_caps_fn)(GstEvent *, GstCaps **);
 typedef GstEvent *(*probe_info_get_event_fn)(GstPadProbeInfo *);
@@ -135,6 +137,7 @@ struct syms {
   remove_probe_fn remove_probe;
   send_event_fn send_event;
   pad_get_peer_fn get_peer;
+  event_copy_fn copy_event;
   event_new_caps_fn event_new_caps;
   event_parse_caps_fn event_parse_caps;
   probe_info_get_event_fn probe_info_get_event;
@@ -185,6 +188,9 @@ static _Atomic unsigned told_parent;
 /* The peer-injection result is logged once per session, even when the trigger supplies the caps. */
 static _Atomic unsigned told_carrier_caps;
 static _Atomic unsigned told_peer_send;
+/* stream-start / segment are forwarded once per session each. */
+static _Atomic unsigned told_start_forward;
+static _Atomic unsigned told_segment_forward;
 /* The audio appsrc caps property is set/logged once per session. */
 static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
@@ -409,6 +415,8 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
   atomic_store_explicit(&told_carrier_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&told_peer_send, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_start_forward, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_segment_forward, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -516,6 +524,7 @@ static int resolve_probe_locked(void) {
   SYM(send_event, "gst_pad_send_event");
   /* Peer injection bypasses the libpf probe that drops CAPS on our own src pad. */
   SYM(get_peer, "gst_pad_get_peer");
+  SYM(copy_event, "gst_event_copy");
   SYM(event_new_caps, "gst_event_new_caps");
   SYM(event_parse_caps, "gst_event_parse_caps");
   SYM(probe_info_get_event, "gst_pad_probe_info_get_event");
@@ -849,22 +858,62 @@ static int on_event(GstPad *pad, void *info, void *user) {
   return PCMHD_PROBE_OK;
 }
 
-/* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS events
+/* libpf's probe on audioresample0:src also drops sticky stream-start and segment events. Without
+ * them the renderer logs "Got data flow before stream-start/segment event" and crashes in libaa.
+ * Forward a COPY to the peer (send_event consumes its argument); the original keeps flowing so the
+ * libpf probe still sees its expected state. */
+static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t session,
+                                   const char *kind, _Atomic unsigned *told) {
+  GstPad *peer = s.get_peer(pad);
+  if (!peer) {
+    sink_log("session=%llu %s peer unavailable; original preserved",
+             (unsigned long long)session, kind);
+    return;
+  }
+  GstEvent *copy = s.copy_event(event);
+  if (!copy) {
+    s.object_unref(peer);
+    sink_log("session=%llu %s copy failed; original preserved",
+             (unsigned long long)session, kind);
+    return;
+  }
+  in_src_rewrite = 1;
+  int ok = s.send_event(peer, copy);
+  in_src_rewrite = 0;
+  s.object_unref(peer);
+  if (atomic_fetch_add_explicit(told, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu forwarded %s to audioresample peer ok=%d",
+             (unsigned long long)session, kind, ok);
+}
+
+/* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS and sticky events
  * (probe_hook_marshal:<audioresample0:src> asked to drop item). Pushing our replacement here goes
- * through that probe and is discarded, and dropping the original left the sink without CAPS.
- * Send the carrier CAPS to the PEER (the downstream sink pad) instead: that path reaches the
- * renderer. The original event is always passed through (OK) so libpf's probe sees the state it
- * expects. The data clock is carried by data-rate/clock-x4 while the negotiated rate is preserved. */
+ * through that probe and is discarded. Send copies to the PEER (the downstream sink pad) instead:
+ * that path reaches the renderer. The original event is always passed through (OK) so libpf's probe
+ * sees the state it expects. The data clock is carried by data-rate/clock-x4 while the negotiated
+ * rate is preserved. */
 static int on_resample_event(GstPad *pad, void *info, void *user) {
   uint64_t session = (uint64_t)(uintptr_t)user;
   if (in_src_rewrite)
     return PCMHD_PROBE_OK;
   if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
     return PCMHD_PROBE_OK;
-  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.get_peer || !s.send_event)
+  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.get_peer || !s.send_event
+      || !s.copy_event)
     return PCMHD_PROBE_OK;
   GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
-  if (!event || !s.event_has_name(event, "GstEventCaps"))
+  if (!event)
+    return PCMHD_PROBE_OK;
+  /* Sticky events first: the renderer needs them before any data flow. */
+  if (s.event_has_name(event, "GstEventStreamStart") || s.event_has_name(event, "stream-start")) {
+    forward_sticky_to_peer(pad, event, session, "stream-start", &told_start_forward);
+    return PCMHD_PROBE_OK;
+  }
+  if (s.event_has_name(event, "GstEventSegment") || s.event_has_name(event, "segment")) {
+    forward_sticky_to_peer(pad, event, session, "segment", &told_segment_forward);
+    return PCMHD_PROBE_OK;
+  }
+  if (!s.event_has_name(event, "GstEventCaps"))
     return PCMHD_PROBE_OK;
   GstCaps *caps = 0;
   s.event_parse_caps(event, &caps);

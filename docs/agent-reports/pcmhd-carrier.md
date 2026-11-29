@@ -686,3 +686,25 @@ La probe audioresample torna attiva ma cambia bersaglio:
 Se il peer manca o l'invio fallisce viene loggato il motivo e l'evento originale passa comunque
 (fail-open sull'originale, senza toccare il fail-closed del carrier). Il percorso del sink, il
 deferred send, il primer Rust e le caps impostate su `audio-app-es` restano invariati.
+
+### Aggiornamento alla revisione `dts-pcm-sticky-peer`
+
+Con la build `582f7c7a` l'handshake riesce (`sink CAPS ... es=1 clock-x4=1 codec-str=mat
+data=192000/8/16 mask=0 state=2`, `carrier CAPS already complete`, `primer accepted; continuing
+feed`), ma il renderer crasha con SIGSEGV in libaa: stderr ripete
+`Got data flow before stream-start event` e `before segment event` su pcm-reformatter, audiobin,
+audio-sink-Queue e lgaudiorender0. La probe di libpf su `audioresample0:src` droppa infatti anche
+`stream-start` e `segment`, mentre la nostra probe inoltrava al peer solo la CAPS carrier.
+
+Ora `on_resample_event()` riconosce anche `GstEventStreamStart` e `GstEventSegment`:
+
+- ottiene il peer del pad, **copia** l'evento con `gst_event_copy` (obbligatorio, perché
+  `gst_pad_send_event` consuma l'argomento) e invia la copia al peer;
+- rilascia il peer e logga una sola volta per sessione per tipo:
+  `session=N forwarded stream-start to audioresample peer ok=<0|1>` e
+  `session=N forwarded segment to audioresample peer ok=<0|1>`;
+- ritorna sempre `PCMHD_PROBE_OK`: l'originale continua e la probe di libpf gestisce lo stato che
+  si aspetta. Se peer mancante, copia fallita o invio rifiutato, log e OK.
+
+La CAPS carrier resta invariata (costruita con `carrier_caps_text`/override e inviata al peer). Non
+sono state toccate le caps di `audio-app-es`, il primer Rust, la probe sink o il deferred send.

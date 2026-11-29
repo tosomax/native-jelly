@@ -248,6 +248,20 @@ static GstEvent *fake_event_new_caps(GstCaps *caps) {
   return &replacement_event;
 }
 
+/* Public gst_event_copy ABI: a distinct event carrying the same structure, consumed by send_event. */
+static GstStructure copied_event_structure;
+static GstEvent copied_event;
+static GstEvent *fake_event_copy(const GstEvent *event) {
+  if (!event)
+    return 0;
+  memset(&copied_event_structure, 0, sizeof(copied_event_structure));
+  if (event->structure)
+    copied_event_structure = *event->structure;
+  copied_event.structure = event->structure ? &copied_event_structure : 0;
+  copied_event.caps = event->caps;
+  return &copied_event;
+}
+
 static void fake_event_parse_caps(GstEvent *event, GstCaps **caps) { *caps = event->caps; }
 static GstEvent *fake_probe_info_get_event(GstPadProbeInfo *info) { return ((FakeProbeInfo *)info)->event; }
 /* Public gst_event_has_name() ABI: compare the EVENT STRUCTURE name; no structure => FALSE. */
@@ -394,6 +408,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_pad_send_event", fake_send_event);
   SYM("gst_pad_get_current_caps", fake_get_current_caps);
   SYM("gst_pad_get_peer", fake_get_peer);
+  SYM("gst_event_copy", fake_event_copy);
   SYM("gst_event_new_caps", fake_event_new_caps);
   SYM("gst_event_parse_caps", fake_event_parse_caps);
   SYM("gst_pad_probe_info_get_event", fake_probe_info_get_event);
@@ -960,6 +975,37 @@ static void test_audioresample_caps_via_peer(void) {
   assert(invoke_resample_event("GstEventCaps", &st) == PCMHD_PROBE_OK);
   assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
   assert(strstr(hook_log_blob, "audioresample caps via peer rate=48000 ok=0"));
+  nj_pcmhd_disarm();
+
+  /* Sticky events dropped by libpf's probe are forwarded to the peer as COPIES. */
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  assert(invoke_resample_event("GstEventStreamStart", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent == &copied_event);
+  assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(strstr(hook_log_blob, "forwarded stream-start to audioresample peer ok=1"));
+  assert(invoke_resample_event("GstEventStreamStart", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
+  assert(count_needles(hook_log_blob, "forwarded stream-start to audioresample peer") == 1);
+  nj_pcmhd_disarm();
+
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && last_sent == &copied_event && audio_queue_pad.named.refs == 0);
+  assert(strstr(hook_log_blob, "forwarded segment to audioresample peer ok=1"));
+  nj_pcmhd_disarm();
+
+  /* A refused sticky send is logged but the original still passes through. */
+  reset();
+  install_resample_for_test();
+  send_result = 0;
+  base_caps(&st, 0);
+  assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
+  assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(strstr(hook_log_blob, "forwarded segment to audioresample peer ok=0"));
   nj_pcmhd_disarm();
 
   /* Already-carrier, non-audio and unsupported rate are untouched. */
