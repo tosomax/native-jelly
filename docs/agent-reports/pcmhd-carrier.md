@@ -643,3 +643,24 @@ Il demuxer ora accoda **un solo chunk carrier reale** (98304 B, 32 ms a 192 kHz)
 Rischio noto: se il sink non è ancora pronto, il primer può essere riprodotto come audio PCM non carrier
 per circa 32 ms prima della CAPS carrier — un pop/breve rumore. È il prezzo per rompere il deadlock;
 il fail-closed resta intatto e il feed successivo è bloccato fino all'handshake.
+
+### Aggiornamento alla revisione `dts-pcm-appsrc-caps`
+
+Il primer raggiunge libpf (`feed a#1 sz=98304 reply=O`), ma il log GStreamer mostra
+`audio-app-es:src caps query result=0`: l'appsrc non ha caps, quindi il buffer viene scartato e il
+sink non vede eventi. Il Load dichiara PCM 48 kHz/8ch, ma libpf non configura la proprietà `caps`
+dell'elemento.
+
+Alla creazione di un elemento con factory `appsrc`, se il carrier è armato e la sessione è corrente:
+
+- si legge il nome dell'elemento con `gst_object_get_name` (simbolo già risolto);
+- solo se il nome è esattamente `audio-app-es` si costruiscono le caps con `gst_caps_from_string` e
+  si chiama `g_object_set(element, "caps", caps, 0)`, liberando poi caps e nome;
+- `video-app-es` e ogni altro appsrc restano intatti;
+- log una volta per sessione: `session=N audio-app-es caps set: S16LE 48000 8ch`.
+
+Le caps impostate sono `audio/x-raw`, `format=S16LE`, `layout=interleaved`, `rate=48000`,
+`channels=8`, `channel-mask=0xc3f`: così l'appsrc emette normalmente l'evento CAPS e il primer può
+fluire verso audioresample e il renderer. La modifica vale sia per `gst_element_factory_make` sia per
+`gst_element_factory_create`. Invariati: probe audioresample (inerti), probe sink, deferred send e
+primer Rust.

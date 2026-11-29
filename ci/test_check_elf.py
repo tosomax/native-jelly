@@ -365,7 +365,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertIn("get_parent_fn get_parent;", hook)
         self.assertIn('dlsym(gst, "gst_pad_get_parent")', hook)
         self.assertIn('dlsym(gst, "gst_object_get_parent")', hook)
-        install = hook[hook.index("static void install_locked("):hook.index("void nj_pcmhd_disarm(void)")]
+        install = hook[hook.index("static void install_locked("):
+                       hook.index("/* pcmhd_lock must be held. libpf's Load declares PCM")]
         self.assertNotIn("g_object_set", install)
         self.assertNotIn("g_object_get", install)
         on_event = hook[hook.index("static int on_event("):hook.index("/* pcmhd_lock must be held. get_static_pad")]
@@ -590,6 +591,37 @@ class PcmhdSourceContractTests(unittest.TestCase):
         # Documentation of the helper no longer claims the wait precedes the first chunk.
         self.assertIn("one primer chunk", carrier)
         self.assertNotIn("before the demuxer writes its first chunk", carrier)
+
+    def test_audio_appsrc_gets_caps_at_creation_only(self):
+        hook = (ROOT / "src/pcmhd_sink.c").read_text()
+        harness = (ROOT / "ci/pcmhd-sink-test.c").read_text()
+        self.assertIn('#define PCMHD_APPSRC_CAPS', hook)
+        self.assertIn('rate=(int)48000, " \\', hook)
+        self.assertIn('static _Atomic unsigned told_appsrc_caps;', hook)
+        self.assertIn("static void set_audio_appsrc_caps_locked(GstElement *element, uint64_t session)", hook)
+        body_start = hook.index("static void set_audio_appsrc_caps_locked(")
+        body_end = hook.index("/* Called by Rust whenever a playback starts or stops.", body_start)
+        body = hook[body_start:body_end]
+        self.assertIn('s.object_get_name(element)', body)
+        self.assertIn('strcmp(name, "audio-app-es")', body)
+        self.assertIn('s.caps_from_string(PCMHD_APPSRC_CAPS)', body)
+        self.assertIn('s.g_object_set(element, "caps", caps, 0)', body)
+        self.assertIn('s.mini_object_unref(caps)', body)
+        self.assertIn('free_name_locked(name)', body)
+        self.assertIn('audio-app-es caps set: S16LE 48000 8ch', body)
+        self.assertIn('told_appsrc_caps', body)
+        # Both factory callsites, only for appsrc, with the armed/session guard.
+        self.assertEqual(hook.count('set_audio_appsrc_caps_locked(element, session);'), 2)
+        self.assertIn('strcmp(factory_name, "appsrc")', hook)
+        self.assertNotIn('strcmp(factory_name, "video-app-es")', hook)
+        # Harness covers make/create, video untouched, disarmed and once-per-session.
+        self.assertIn("test_audio_appsrc_caps_property", harness)
+        self.assertIn('static GstElementFactory appsrc_factory', harness)
+        self.assertIn('audio-app-es', harness)
+        self.assertIn('video-app-es', harness)
+        self.assertIn('appsrc_video_next', harness)
+        self.assertIn('assert(video_appsrc.caps == 0 && audio_appsrc.caps == 0)', harness)
+        self.assertIn('count_needles(hook_log_blob, "audio-app-es caps set:") == 1', harness)
 
     def test_timeout_trigger_is_clamped_and_logged(self):
         carrier = (ROOT / "rust-modules/src/player/es_carrier.rs").read_text()

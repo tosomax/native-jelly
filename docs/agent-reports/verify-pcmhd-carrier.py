@@ -315,6 +315,16 @@ check('harness exercises structure names, st= lines, vendor names and no-structu
       and 'GstEventLgPrivateVendorSpecificEvent' in harness
       and '"pad=sink type=other st=? t="' in harness
       and 'struct GstEvent {\n  GstStructure *structure;' in harness)
+check('audio appsrc gets 48 kHz/8ch caps at creation from both factories, video untouched',
+      '#define PCMHD_APPSRC_CAPS' in hook
+      and 'static void set_audio_appsrc_caps_locked(GstElement *element, uint64_t session)' in hook
+      and 'strcmp(name, "audio-app-es")' in hook
+      and 's.g_object_set(element, "caps", caps, 0)' in hook
+      and 'audio-app-es caps set: S16LE 48000 8ch' in hook
+      and 'static _Atomic unsigned told_appsrc_caps;' in hook
+      and hook.count('set_audio_appsrc_caps_locked(element, session);') == 2
+      and 'test_audio_appsrc_caps_property' in harness
+      and 'video_appsrc.caps == 0' in harness)
 check('probe counts total/caps/stream-start/flush events',
       'static _Atomic uint64_t events_total' in hook
       and 'static _Atomic uint64_t events_caps' in hook

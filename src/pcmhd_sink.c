@@ -57,6 +57,12 @@ extern void nj_pcmhd_hooks_log(const char *message);
   "channels=(int)8, channel-mask=(bitmask)0xc3f, acmod=(uint)0, es=(boolean)true, " \
   "codec-str=(string)mat, clock-x4=(boolean)true, data-rate=(int)192000, " \
   "data-channels=(int)8, data-bps=(int)16"
+/* libpf declares PCM 48 kHz/8ch in the Load but never configures the appsrc caps: the caps query
+ * on audio-app-es:src returns 0 and the primer buffer is discarded. Set the element property at
+ * creation so appsrc emits a normal CAPS event. Never touch video-app-es or other appsrc elements. */
+#define PCMHD_APPSRC_CAPS \
+  "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, " \
+  "channels=(int)8, channel-mask=(bitmask)0xc3f"
 /* Public GstPadProbeType EVENT_DOWNSTREAM|EVENT_FLUSH and GstPadProbeReturn OK/DROP. */
 #define PCMHD_EVENT_PROBE_MASK 0x140u
 /* The audioresample src pad sees downstream events only; no FLUSH bit is needed. */
@@ -177,6 +183,8 @@ static _Atomic unsigned told_refused;
 static _Atomic unsigned told_parent;
 /* The successful push at audioresample is logged once per session. */
 static _Atomic unsigned told_carrier_caps;
+/* The audio appsrc caps property is set/logged once per session. */
+static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
 static _Atomic unsigned deferred_pending;
 /* The host harness turns this off and drives deferred_caps_thread() synchronously: a real detached
@@ -398,6 +406,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
   atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
   atomic_store_explicit(&told_carrier_caps, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
   event_log_lines = 0;
@@ -944,6 +953,33 @@ static void install_locked(GstElement *sink, uint64_t session) {
   }
 }
 
+/* pcmhd_lock must be held. libpf's Load declares PCM 48 kHz/8ch but leaves the appsrc without caps,
+ * so its caps query fails and the primer is dropped. Give ONLY audio-app-es the matching caps at
+ * creation; video-app-es and any other appsrc are untouched. Missing name/symbol changes nothing. */
+static void set_audio_appsrc_caps_locked(GstElement *element, uint64_t session) {
+  if (!s.object_get_name || !s.caps_from_string || !s.g_object_set || !s.mini_object_unref)
+    return;
+  char *name = s.object_get_name(element);
+  if (!name) {
+    sink_log("session=%llu audio appsrc name unavailable; caps untouched",
+             (unsigned long long)session);
+    return;
+  }
+  if (!strcmp(name, "audio-app-es")) {
+    GstCaps *caps = s.caps_from_string(PCMHD_APPSRC_CAPS);
+    if (!caps) {
+      sink_log("session=%llu audio-app-es caps_from_string refused", (unsigned long long)session);
+    } else {
+      s.g_object_set(element, "caps", caps, 0);
+      s.mini_object_unref(caps);
+      if (atomic_fetch_add_explicit(&told_appsrc_caps, 1, memory_order_relaxed) == 0)
+        sink_log("session=%llu audio-app-es caps set: S16LE 48000 8ch",
+                 (unsigned long long)session);
+    }
+  }
+  free_name_locked(name);
+}
+
 /* Called by Rust whenever a playback starts or stops. Removes the hook and drops the pad reference
  * instead of leaving the last sink alive between playbacks. */
 void nj_pcmhd_disarm(void) {
@@ -984,6 +1020,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   int armed = nj_pcmhd_armed_load();
   int audiosink = factory_name && !strcmp(factory_name, "audiosink");
   int audioresample = factory_name && !strcmp(factory_name, "audioresample");
+  int appsrc = factory_name && !strcmp(factory_name, "appsrc");
 
   atomic_fetch_add_explicit(&make_calls_total, 1, memory_order_relaxed);
   pthread_mutex_lock(&pcmhd_lock);
@@ -991,7 +1028,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
                           armed, session, &make_logged);
   int make_ready = resolve_make_locked();
   make = s.make;
-  if (make_ready && armed && (audiosink || audioresample))
+  if (make_ready && armed && (audiosink || audioresample || appsrc))
     probe_ready = resolve_probe_locked();
   pthread_mutex_unlock(&pcmhd_lock);
 
@@ -1002,7 +1039,7 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
       sink_log("NOT ARMED: real gst_element_factory_make unavailable");
     return 0;
   }
-  if (armed && (audiosink || audioresample) && !probe_ready)
+  if (armed && (audiosink || audioresample || appsrc) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory still forwarded");
 
   /* Guard ONLY the real call: a create it invokes internally must not masquerade as a libpf
@@ -1011,13 +1048,15 @@ GstElement *gst_element_factory_make(const char *factory_name, const char *name)
   in_real_make = 1;
   GstElement *element = make(factory_name, name);
   in_real_make = previous;
-  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample)
+  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample || appsrc)
       && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
     if (audiosink)
       install_locked(element, session);
     if (audioresample)
       install_src_probe_locked(element, session);
+    if (appsrc)
+      set_audio_appsrc_caps_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;
@@ -1033,6 +1072,7 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   int armed = nj_pcmhd_armed_load();
   int audiosink = 0;
   int audioresample = 0;
+  int appsrc = 0;
 
   /* The real make may call create internally. That nested call is an implementation detail of
    * make, not a libpf callsite: resolve and forward it, but do not count it, log it, or install
@@ -1059,7 +1099,8 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
   create = s.create;
   audiosink = factory_name && !strcmp(factory_name, "audiosink");
   audioresample = factory_name && !strcmp(factory_name, "audioresample");
-  if (create_ready && armed && (audiosink || audioresample))
+  appsrc = factory_name && !strcmp(factory_name, "appsrc");
+  if (create_ready && armed && (audiosink || audioresample || appsrc))
     probe_ready = resolve_probe_locked();
   if (fresh_name && !adopted)
     free_name_locked(fresh_name);
@@ -1070,17 +1111,19 @@ GstElement *gst_element_factory_create(GstElementFactory *factory, const char *n
       sink_log("NOT ARMED: real gst_element_factory_create unavailable");
     return 0;
   }
-  if (armed && (audiosink || audioresample) && !probe_ready)
+  if (armed && (audiosink || audioresample || appsrc) && !probe_ready)
     refuse_carrier(session, "probe symbols unavailable; factory_create still forwarded");
 
   GstElement *element = create(factory, name);
-  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample)
+  if (element && nj_pcmhd_armed_load() && (audiosink || audioresample || appsrc)
       && session == nj_pcmhd_session_load()) {
     pthread_mutex_lock(&pcmhd_lock);
     if (audiosink)
       install_locked(element, session);
     if (audioresample)
       install_src_probe_locked(element, session);
+    if (appsrc)
+      set_audio_appsrc_caps_locked(element, session);
     pthread_mutex_unlock(&pcmhd_lock);
   }
   return element;

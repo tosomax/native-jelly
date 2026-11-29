@@ -76,6 +76,7 @@ struct GstElement {
   const char *name; /* FakeNamedObject prefix: gst_object_get_name() on the pad's parent */
   int property;
   int has_property;
+  GstCaps *caps; /* the "caps" property set on audio-app-es */
   GstPad pad;
 };
 
@@ -112,6 +113,11 @@ static GstEvent *last_sent;
 static char last_caps_string[512];
 /* audioresample src-pad rewrite fixtures. */
 static GstElement resample_element;
+static GstElement audio_appsrc;
+static GstElement video_appsrc;
+static GstStructure appsrc_caps_structure;
+static GstCaps appsrc_caps = { &appsrc_caps_structure };
+static void base_caps(GstStructure *st, int es);
 static int push_result;
 static int push_calls;
 static GstEvent *last_pushed_event;
@@ -137,8 +143,10 @@ struct GstElementFactory { struct FakeNamedObject named; };
 static GstElementFactory resample_factory = { { 0, "audioresample" } };
 static GstElementFactory audiosink_factory = { { 0, "audiosink" } };
 static GstElementFactory identity_factory = { { 0, "identity" } };
+static GstElementFactory appsrc_factory = { { 0, "appsrc" } };
 static int fake_create_count;
 static int create_missing;
+static int appsrc_video_next; /* test fixture: return video-app-es from the next appsrc creation */
 
 static GstElement *fake_make(const char *factory, const char *name) {
   make_calls++;
@@ -147,6 +155,8 @@ static GstElement *fake_make(const char *factory, const char *name) {
     return gst_element_factory_create(&audiosink_factory, name);
   if (factory && !strcmp(factory, "audioresample"))
     return &resample_element;
+  if (factory && !strcmp(factory, "appsrc"))
+    return appsrc_video_next ? &video_appsrc : &audio_appsrc;
   if (!factory || strcmp(factory, "audiosink"))
     return &replacement_element;
   return make_calls % 2 ? &element : &replacement_element;
@@ -157,6 +167,8 @@ static GstElement *fake_create(GstElementFactory *factory, const char *name) {
   fake_create_count++;
   if (factory && !strcmp(factory->named.name, "audioresample"))
     return &resample_element;
+  if (factory && !strcmp(factory->named.name, "appsrc"))
+    return appsrc_video_next ? &video_appsrc : &audio_appsrc;
   if (!factory || strcmp(factory->named.name, "audiosink"))
     return &replacement_element;
   return fake_create_count % 2 ? &element : &replacement_element;
@@ -252,12 +264,20 @@ static const GstStructure *fake_event_get_structure(GstEvent *event) {
 }
 static GstCaps *fake_caps_from_string(const char *caps) {
   snprintf(last_caps_string, sizeof(last_caps_string), "%s", caps ? caps : "");
-  assert(strstr(caps, "data-rate=(int)192000"));
-  assert(strstr(caps, "channels=(int)8"));
-  assert(strstr(caps, "clock-x4=(boolean)true"));
-  assert(strstr(caps, "es=(boolean)true"));
-  assert(strstr(caps, "codec-str=(string)mat"));
-  return &carrier_caps;
+  if (strstr(caps, "data-rate=(int)192000")) {
+    assert(strstr(caps, "channels=(int)8"));
+    assert(strstr(caps, "clock-x4=(boolean)true"));
+    assert(strstr(caps, "es=(boolean)true"));
+    assert(strstr(caps, "codec-str=(string)mat"));
+    return &carrier_caps;
+  }
+  /* The plain audio-app-es caps: no carrier fields, rate 48000, 8 channels. */
+  if (strstr(caps, "rate=(int)48000") && strstr(caps, "channel-mask=(bitmask)0xc3f")) {
+    base_caps(&appsrc_caps_structure, 0);
+    appsrc_caps_structure.rate = 48000;
+    return &appsrc_caps;
+  }
+  return 0;
 }
 static GstStructure *fake_caps_get_structure(const GstCaps *caps, unsigned int index) { return index == 0 ? caps->structure : 0; }
 static const char *fake_structure_get_name(const GstStructure *st) { return st->name; }
@@ -298,7 +318,9 @@ static int fake_structure_get_boolean(const GstStructure *st, const char *field,
   }
   return 0;
 }
-static void fake_mini_object_unref(void *object) { assert(object == &carrier_caps); }
+static void fake_mini_object_unref(void *object) {
+  assert(object == &carrier_caps || object == &appsrc_caps);
+}
 /* Both GstPad and GstElement start with a reference count. */
 struct FakeRefObject { int refs; };
 static void fake_object_unref(void *object) {
@@ -313,17 +335,26 @@ static void *fake_object_ref(void *object) {
   return object;
 }
 static void fake_g_object_set(void *object, const char *property, ...) {
-  GstElement *sink = object;
+  GstElement *element = object;
   va_list args;
-  assert(!strcmp(property, "pcm-multi-ch"));
-  va_start(args, property);
-  int value = va_arg(args, int);
-  (void)va_arg(args, int); /* documented varargs terminator */
-  va_end(args);
-  if (property_ready_on_caps && !caps_in_progress)
-    return; /* renderer not open yet: the setter would silently fail */
-  if (sink->has_property)
-    sink->property = value;
+  if (!strcmp(property, "pcm-multi-ch")) {
+    va_start(args, property);
+    int value = va_arg(args, int);
+    (void)va_arg(args, int); /* documented varargs terminator */
+    va_end(args);
+    if (property_ready_on_caps && !caps_in_progress)
+      return; /* renderer not open yet: the setter would silently fail */
+    if (element->has_property)
+      element->property = value;
+  } else if (!strcmp(property, "caps")) {
+    va_start(args, property);
+    GstCaps *caps = va_arg(args, GstCaps *);
+    (void)va_arg(args, int); /* documented varargs terminator */
+    va_end(args);
+    element->caps = caps;
+  } else {
+    assert(0 && "unexpected GObject property");
+  }
 }
 static void fake_g_object_get(void *object, const char *property, ...) {
   GstElement *sink = object;
@@ -416,17 +447,23 @@ static void reset(void) {
   memset(&element, 0, sizeof(element));
   memset(&replacement_element, 0, sizeof(replacement_element));
   memset(&resample_element, 0, sizeof(resample_element));
+  memset(&audio_appsrc, 0, sizeof(audio_appsrc));
+  memset(&video_appsrc, 0, sizeof(video_appsrc));
   element.has_property = replacement_element.has_property = 1;
   element.name = "lgaudiorender0";
   replacement_element.name = "lgaudiorender1";
   resample_element.name = "audioresample0";
+  audio_appsrc.name = "audio-app-es";
+  video_appsrc.name = "video-app-es";
   base_caps(&carrier_structure, 1);
   carrier_caps.structure = &carrier_structure;
+  memset(&appsrc_caps_structure, 0, sizeof(appsrc_caps_structure));
   memset(&replacement_event, 0, sizeof(replacement_event));
   armed = 0;
   session = 1;
   ready_calls = refused_calls = make_calls = 0;
   fake_create_count = 0;
+  appsrc_video_next = 0;
   make_calls_create = 0;
   add_probe_calls = 0;
   hook_log_calls = 0;
@@ -883,6 +920,48 @@ static void test_audioresample_probe_is_inert(void) {
   assert(src_probes_count == 0 && resample_element.pad.probes == 0);
 }
 
+static void test_audio_appsrc_caps_property(void) {
+  /* make: only audio-app-es gets the 48 kHz/8ch caps, once per session. */
+  reset();
+  armed = 1;
+  assert(gst_element_factory_make("appsrc", 0) == &audio_appsrc);
+  assert(audio_appsrc.caps == &appsrc_caps);
+  assert(appsrc_caps_structure.rate == 48000 && appsrc_caps_structure.channels == 8);
+  assert(!strcmp(appsrc_caps_structure.name, "audio/x-raw"));
+  assert(!strcmp(appsrc_caps_structure.format, "S16LE"));
+  assert(!strcmp(appsrc_caps_structure.layout, "interleaved"));
+  assert(strstr(last_caps_string, "rate=(int)48000"));
+  assert(strstr(last_caps_string, "channel-mask=(bitmask)0xc3f"));
+  assert(strstr(hook_log_blob, "session=1 audio-app-es caps set: S16LE 48000 8ch"));
+  assert(count_needles(hook_log_blob, "audio-app-es caps set:") == 1);
+  /* A second creation does not repeat the diagnostic. */
+  assert(gst_element_factory_make("appsrc", 0) == &audio_appsrc);
+  assert(count_needles(hook_log_blob, "audio-app-es caps set:") == 1);
+  nj_pcmhd_disarm();
+
+  /* video-app-es is left untouched. */
+  reset();
+  armed = 1;
+  appsrc_video_next = 1;
+  assert(gst_element_factory_make("appsrc", 0) == &video_appsrc);
+  assert(video_appsrc.caps == 0 && audio_appsrc.caps == 0);
+  assert(!strstr(hook_log_blob, "audio-app-es caps set"));
+  nj_pcmhd_disarm();
+
+  /* create: same behaviour for audio-app-es. */
+  reset();
+  armed = 1;
+  assert(gst_element_factory_create(&appsrc_factory, 0) == &audio_appsrc);
+  assert(audio_appsrc.caps == &appsrc_caps);
+  assert(strstr(hook_log_blob, "audio-app-es caps set: S16LE 48000 8ch"));
+  nj_pcmhd_disarm();
+
+  /* Disarmed creation never sets the property. */
+  reset();
+  assert(gst_element_factory_make("appsrc", 0) == &audio_appsrc);
+  assert(audio_appsrc.caps == 0);
+}
+
 int main(void) {
   test_disarmed_and_non_audio_need_only_real_make();
   test_factory_create_forwards_diagnoses_and_installs();
@@ -895,6 +974,7 @@ int main(void) {
   test_event_log_counts_and_probe_timing();
   test_structure_name_classification_and_log();
   test_audioresample_probe_is_inert();
+  test_audio_appsrc_caps_property();
   puts("pcmhd_sink host tests: OK");
   return 0;
 }
