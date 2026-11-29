@@ -156,17 +156,14 @@ check('harness covers audioresample push, 96000 refusal and sink refusal without
       and '{ 44100, 48000, 192000 }' in harness
       and 'st.rate = 96000;' in harness
       and 'test_sink_refuses_non_carrier_without_sending_an_event' in harness)
-check('rewrite is upstream: push on audioresample src pad, no send_event in any probe',
-      'SYM(push_event, "gst_pad_push_event")' in hook
-      and '#define PCMHD_SRC_PROBE_MASK 0x40u' in hook
-      and '#define PCMHD_SRC_PROBES_MAX 4' in hook
+check('carrier CAPS is delivered by a deferred thread, never from inside a probe',
+      'static void *deferred_caps_thread(void *arg)' in hook
+      and 'pthread_create(&th, 0, deferred_caps_thread, d)' in hook
+      and 'int ok = s.send_event(d->pad, event);' in hook
       and 'static int on_resample_event(GstPad *pad, void *info, void *user)' in hook
-      and 'int ok = s.push_event(pad, sent);' in hook
-      and 'return PCMHD_PROBE_DROP;' in hook
-      and 'carrier caps pushed at audioresample rate=%d' in hook
-      and 's.send_event' not in hook[hook.index('static int on_resample_event('):]
-      and 'in_carrier' not in hook
-      and 'refuse_carrier(session, "sink did not receive the carrier CAPS")' in hook)
+      and 'carrier caps pushed at audioresample rate=%d' not in hook
+      and 's.object_ref(pad);' in hook
+      and 'deferred carrier caps sent rate=%d ok=%d' in hook)
 check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
       'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
       and 'rate=(int)%d' in hook
@@ -190,7 +187,7 @@ check('hook uses public event/probe accessors, no GType ABI',
 check('hook has no donor event/probe offsets', 'PCMHD_EVENT_TYPE_OFFSET' not in hook and 'PCMHD_PROBE_INFO_DATA_OFFSET' not in hook)
 check('hook validates es=false and incomplete carrier caps', 'structure_get_boolean' in hook and 'carrier_fields_match' in hook)
 check('hook preserves original CAPS on send refusal', 'if (!ok)' in hook and 'return PCMHD_PROBE_OK' in hook)
-check('hook balances pad refs and disarms', 's.object_ref(pad)' not in hook and 'void nj_pcmhd_disarm(void)' in hook)
+check('hook balances pad refs and disarms', 's.object_ref(pad)' in hook and 'void nj_pcmhd_disarm(void)' in hook)
 check('remove_probe has the public void ABI', 'typedef void (*remove_probe_fn)' in hook)
 check('hook sets and verifies pcm-multi-ch through exported GObject functions',
       'dlsym(gobj, "g_object_set")' in hook and 'dlsym(gobj, "g_object_get")' in hook

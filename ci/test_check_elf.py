@@ -311,7 +311,8 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertNotIn("PCMHD_EVENT_TYPE_OFFSET", hook)
         self.assertNotIn("PCMHD_PROBE_INFO_DATA_OFFSET", hook)
         self.assertIn("typedef void (*remove_probe_fn)(GstPad *, unsigned long);", hook)
-        self.assertNotIn("s.object_ref(pad)", hook)
+        self.assertIn("s.object_ref(pad);", hook)
+        self.assertIn("s.object_unref(d->pad);", hook)
         self.assertIn("void nj_pcmhd_disarm(void)", hook)
         self.assertIn("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif", hook)
 
@@ -515,23 +516,21 @@ class PcmhdSourceContractTests(unittest.TestCase):
         self.assertGreaterEqual(hook.count("install_src_probe_locked(element, session);"), 2)
         start = hook.index("static int on_resample_event(")
         end = hook.index("/* pcmhd_lock must be held. One entry per audioresample", start)
+        # The audioresample probe is deliberately inert: its push never reached the renderer and
+        # dropping the original left the sink without CAPS (the fallback then crashed).
         body = hook[start:end]
-        self.assertIn("if (in_src_rewrite)", body)
-        self.assertIn("int ok = s.push_event(pad, sent);", body)
-        self.assertIn("return PCMHD_PROBE_DROP;", body)
-        self.assertNotIn("s.send_event", body)
-        self.assertNotIn("get_peer", body)
-        self.assertIn('s.event_has_name(event, "GstEventCaps")', body)
-        self.assertIn('strcmp(name, "audio/x-raw")', body)
-        self.assertIn("pcm_rate_ok(rate)", body)
-        self.assertIn("carrier_caps_override(text, sizeof(text))", body)
-        self.assertIn("carrier_caps_text(rate, mask, text, sizeof(text))", body)
-        self.assertIn("carrier caps pushed at audioresample rate=%d", body)
-        # The sink probe only validates: state==1 is a fail-closed REFUSED, never a send.
+        self.assertIn("DELIBERATELY INERT", body)
+        self.assertNotIn("push_event(pad, sent)", body)
+        # The carrier CAPS is delivered by a detached thread on the sink pad, outside the streaming
+        # callback: an in-probe send_event re-enters the pad and aborts the app.
+        self.assertIn("static void *deferred_caps_thread(void *arg)", hook)
+        self.assertIn("pthread_create(&th, 0, deferred_caps_thread, d)", hook)
+        self.assertIn("int ok = s.send_event(d->pad, event);", hook)
+        self.assertIn("deferred carrier caps sent rate=%d ok=%d", hook)
+        self.assertIn("s.object_ref(pad);", hook)
         sink_start = hook.index("static int on_event(")
         self.assertNotIn("s.send_event", hook[sink_start:start])
-        self.assertNotIn("in_carrier", hook)
-        self.assertIn('refuse_carrier(session, "sink did not receive the carrier CAPS")', hook)
+        self.assertIn("struct deferred_caps *d = calloc(1, sizeof(*d));", hook[sink_start:start])
         self.assertIn("nj_pcmhd_sink_ready(session);", hook[sink_start:start])
         # Rewritten CAPS keeps the negotiated rate and adds the carrier fields.
         self.assertIn("rate == 44100 || rate == 48000 || rate == 192000", hook)

@@ -303,6 +303,12 @@ static void fake_object_unref(void *object) {
   assert(o && o->refs > 0);
   o->refs--;
 }
+static void *fake_object_ref(void *object) {
+  struct FakeRefObject *o = object;
+  assert(o && o->refs >= 0);
+  o->refs++;
+  return object;
+}
 static void fake_g_object_set(void *object, const char *property, ...) {
   GstElement *sink = object;
   va_list args;
@@ -371,6 +377,7 @@ void *__wrap_dlsym(void *handle, const char *name) {
   SYM("gst_structure_get_boolean", fake_structure_get_boolean);
   SYM("gst_mini_object_unref", fake_mini_object_unref);
   SYM("gst_object_unref", fake_object_unref);
+  SYM("gst_object_ref", fake_object_ref);
   SYM("g_object_set", fake_g_object_set);
   SYM("g_object_get", fake_g_object_get);
 #undef SYM
@@ -423,6 +430,7 @@ static void reset(void) {
   last_caps_string[0] = 0;
   make_missing = create_missing = probe_symbols_missing = add_probe_fail = 0;
   property_ready_on_caps = 0;
+  deferred_enabled = 0; /* the real detached thread would race the fakes */
   caps_in_progress = 0;
   pad_get_parent_missing = 0;
   send_result = 1;

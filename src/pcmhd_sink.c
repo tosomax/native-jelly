@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -108,6 +109,7 @@ typedef const char *(*structure_get_string_fn)(const GstStructure *, const char 
 typedef int (*structure_get_boolean_fn)(const GstStructure *, const char *, int *);
 typedef void (*mini_object_unref_fn)(void *);
 typedef void (*object_unref_fn)(void *);
+typedef void *(*object_ref_fn)(void *);
 typedef void (*g_object_set_fn)(void *, const char *, ...);
 typedef void (*g_object_get_fn)(void *, const char *, ...);
 
@@ -140,6 +142,7 @@ struct syms {
   structure_get_boolean_fn structure_get_boolean;
   mini_object_unref_fn mini_object_unref;
   object_unref_fn object_unref;
+  object_ref_fn object_ref;
   g_object_set_fn g_object_set;
   g_object_get_fn g_object_get;
 };
@@ -172,6 +175,11 @@ static _Atomic unsigned told_refused;
 static _Atomic unsigned told_parent;
 /* The successful push at audioresample is logged once per session. */
 static _Atomic unsigned told_carrier_caps;
+/* One deferred carrier CAPS per installation. */
+static _Atomic unsigned deferred_pending;
+/* The host harness turns this off and drives deferred_caps_thread() synchronously: a real detached
+ * thread would race its fake bookkeeping. The device build leaves it at 1. */
+static int deferred_enabled = 1;
 /* Entry counts are deliberately process-lifetime: the Rust refusal line must be able to say the
  * wrappers were NEVER entered even when every log file is missing. */
 static _Atomic uint64_t make_calls_total;
@@ -388,6 +396,7 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_refused, 0, memory_order_relaxed);
   atomic_store_explicit(&told_parent, 0, memory_order_relaxed);
   atomic_store_explicit(&told_carrier_caps, 0, memory_order_relaxed);
+  atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
   event_log_lines = 0;
   event_log_suppressed = 0;
@@ -508,6 +517,7 @@ static int resolve_probe_locked(void) {
   SYM(structure_get_boolean, "gst_structure_get_boolean");
   SYM(mini_object_unref, "gst_mini_object_unref");
   SYM(object_unref, "gst_object_unref");
+  SYM(object_ref, "gst_object_ref");
 #undef SYM
   /* gst_pad_get_parent is PUBLIC API but a macro in GStreamer 1.x:
    *   #define gst_pad_get_parent(pad) gst_object_get_parent (GST_OBJECT_CAST (pad))
@@ -573,6 +583,51 @@ static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size) {
              "clock-x4=(boolean)true, data-rate=(int)192000, data-channels=(int)8, "
              "data-bps=(int)16, acmod=(uint)0",
              rate);
+}
+
+/* Deferred carrier CAPS delivery. Sending a CAPS event into the sink FROM ITS OWN PROBE aborts the
+ * TV (re-entrancy: even a byte-identical CAPS kills it). The probe therefore lets the original CAPS
+ * through (the sink configures PCM at the negotiated rate) and a detached thread sends the carrier
+ * CAPS a moment later, from outside the streaming callback. */
+struct deferred_caps {
+  GstPad *pad;
+  int rate;
+  uint64_t mask;
+  uint64_t session;
+};
+static _Atomic unsigned deferred_sent;
+
+static int carrier_caps_override(char *out, size_t size);
+
+static void *deferred_caps_thread(void *arg) {
+  struct deferred_caps *d = arg;
+  struct timespec ts = { 0, 30 * 1000 * 1000 }; /* 30 ms: the PCM CAPS has been handled by then */
+  nanosleep(&ts, 0);
+  char text[PCMHD_CARRIER_TEXT_MAX];
+  if (!carrier_caps_override(text, sizeof(text)))
+    carrier_caps_text(d->rate, d->mask, text, sizeof(text));
+  GstCaps *caps = s.caps_from_string(text);
+  if (!caps) {
+    sink_log("session=%llu deferred carrier caps_from_string refused", (unsigned long long)d->session);
+    goto done;
+  }
+  GstEvent *event = s.event_new_caps(caps);
+  s.mini_object_unref(caps);
+  if (!event) {
+    sink_log("session=%llu deferred carrier event_new_caps failed", (unsigned long long)d->session);
+    goto done;
+  }
+  int ok = s.send_event(d->pad, event);
+  if (atomic_fetch_add_explicit(&deferred_sent, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu deferred carrier caps sent rate=%d ok=%d",
+             (unsigned long long)d->session, d->rate, ok);
+  if (!ok)
+    refuse_carrier(d->session, "sink rejected the deferred carrier CAPS");
+done:
+  if (d->pad)
+    s.object_unref(d->pad);
+  free(d);
+  return 0;
 }
 
 /* Dev-only override used to bisect the carrier CAPS on the TV without rebuilding. The app's /tmp
@@ -740,10 +795,33 @@ static int on_event(GstPad *pad, void *info, void *user) {
     return PCMHD_PROBE_OK;
   }
 
-  /* NO send_event from inside this probe: it re-enters the sink pad probe and the TV aborts with
-   * SIGABRT, even for a byte-identical CAPS. The rewrite now happens upstream on the audioresample
-   * src pad. A PCM CAPS that is not yet a carrier is a fail-closed refusal, not a crash. */
-  refuse_carrier(session, "sink did not receive the carrier CAPS");
+  /* Let the original PCM CAPS through and send the carrier CAPS from a separate thread: the
+   * in-probe send_event re-enters this pad and the TV aborts with SIGABRT. */
+  if (deferred_enabled && atomic_exchange_explicit(&deferred_pending, 1, memory_order_relaxed) == 0) {
+    struct deferred_caps *d = calloc(1, sizeof(*d));
+    if (d) {
+      GstCaps *incoming = caps;
+      GstStructure *in = s.caps_get_structure(incoming, 0);
+      int r = 0;
+      uint64_t m = 0;
+      if (in) {
+        s.structure_get_int(in, "rate", &r);
+        s.structure_get_uint64(in, "channel-mask", &m);
+      }
+      d->pad = pad;
+      s.object_ref(pad); /* held until the thread finishes */
+      d->rate = r;
+      d->mask = m;
+      d->session = session;
+      pthread_t th;
+      if (pthread_create(&th, 0, deferred_caps_thread, d) == 0)
+        pthread_detach(th);
+      else {
+        s.object_unref(pad);
+        free(d);
+      }
+    }
+  }
   return PCMHD_PROBE_OK;
 }
 
@@ -753,74 +831,15 @@ static int on_event(GstPad *pad, void *info, void *user) {
  * chain and dropping the original makes the carrier CAPS win. The data clock is carried by
  * data-rate/clock-x4 while the negotiated rate is preserved, so audioresample never converts. */
 static int on_resample_event(GstPad *pad, void *info, void *user) {
-  uint64_t session = (uint64_t)(uintptr_t)user;
+  /* DELIBERATELY INERT. Pushing a CAPS from here did not reach the renderer (the event was dropped
+   * downstream) and dropping the original left the sink without CAPS, so the app fell back and
+   * crashed (SIGSEGV). The carrier CAPS is now delivered by deferred_caps_thread() on the sink pad,
+   * outside the streaming callback. The probe is kept installed only as a hook point, and costs
+   * nothing on non-CAPS events. */
+  (void)pad; (void)info; (void)user;
   if (in_src_rewrite)
     return PCMHD_PROBE_OK;
-  if (!nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
-    return PCMHD_PROBE_OK;
-  if (!info || !s.probe_info_get_event || !s.event_has_name || !s.push_event)
-    return PCMHD_PROBE_OK;
-  GstEvent *event = s.probe_info_get_event((GstPadProbeInfo *)info);
-  if (!event || !s.event_has_name(event, "GstEventCaps"))
-    return PCMHD_PROBE_OK;
-  GstCaps *caps = 0;
-  s.event_parse_caps(event, &caps);
-  if (!caps)
-    return PCMHD_PROBE_OK;
-  GstStructure *st = s.caps_get_structure(caps, 0);
-  if (!st)
-    return PCMHD_PROBE_OK;
-  const char *name = s.structure_get_name(st);
-  const char *format = s.structure_get_string(st, "format");
-  const char *layout = s.structure_get_string(st, "layout");
-  int rate = 0, channels = 0, es = 0;
-  uint64_t mask = 0;
-  if (!name || strcmp(name, "audio/x-raw"))
-    return PCMHD_PROBE_OK;
-  if (!format || strcmp(format, "S16LE") || !layout || strcmp(layout, "interleaved"))
-    return PCMHD_PROBE_OK;
-  if (!s.structure_get_int(st, "channels", &channels) || channels != 8)
-    return PCMHD_PROBE_OK;
-  if (!s.structure_get_int(st, "rate", &rate) || !pcm_rate_ok(rate))
-    return PCMHD_PROBE_OK;
-  /* An already-complete carrier must pass through untouched. */
-  if (s.structure_get_boolean(st, "es", &es) && es)
-    return PCMHD_PROBE_OK;
-  s.structure_get_uint64(st, "channel-mask", &mask);
-
-  char text[PCMHD_CARRIER_TEXT_MAX];
-  if (carrier_caps_override(text, sizeof(text))) {
-    if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
-      sink_log("session=%llu carrier caps from trigger: %s",
-               (unsigned long long)session, text);
-  } else {
-    carrier_caps_text(rate, mask, text, sizeof(text));
-  }
-  GstCaps *replacement = s.caps_from_string(text);
-  if (!replacement) {
-    sink_log("session=%llu audioresample caps_from_string refused; original preserved",
-             (unsigned long long)session);
-    return PCMHD_PROBE_OK;
-  }
-  GstEvent *sent = s.event_new_caps(replacement);
-  s.mini_object_unref(replacement);
-  if (!sent) {
-    sink_log("session=%llu audioresample event_new_caps failed; original preserved",
-             (unsigned long long)session);
-    return PCMHD_PROBE_OK;
-  }
-  in_src_rewrite = 1;
-  int ok = s.push_event(pad, sent);
-  in_src_rewrite = 0;
-  if (!ok) {
-    sink_log("session=%llu audioresample carrier CAPS push refused; original preserved",
-             (unsigned long long)session);
-    return PCMHD_PROBE_OK;
-  }
-  if (atomic_fetch_add_explicit(&told_carrier_caps, 1, memory_order_relaxed) == 0)
-    sink_log("session=%llu carrier caps pushed at audioresample rate=%d",
-             (unsigned long long)session, rate);
-  return PCMHD_PROBE_DROP;
+  return PCMHD_PROBE_OK;
 }
 
 /* pcmhd_lock must be held. One entry per audioresample src pad; reinstalling the same pad replaces
