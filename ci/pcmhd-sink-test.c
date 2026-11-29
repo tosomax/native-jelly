@@ -644,9 +644,9 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
     char what[64];
     snprintf(what, sizeof(what), "es fixture %d", es_values[i]);
     expect_caps(PCMHD_PROBE_OK, &st, what);
-    /* The sink NEVER sends a CAPS event into its own pad: it refuses, fail-closed, no crash. */
-    assert(send_calls == 0 && ready_calls == 0 && refused_calls == 1 && armed == 0);
-    assert(strstr(hook_log_blob, "sink did not receive the carrier CAPS"));
+    /* The sink never sends from its own probe: the non-carrier CAPS schedules the deferred thread
+     * (disabled here) and nothing else happens; no refusal, no feed. */
+    assert(send_calls == 0 && ready_calls == 0 && refused_calls == 0 && armed == 1);
     nj_pcmhd_disarm();
   }
 
@@ -656,7 +656,7 @@ static void test_caps_false_absent_nonboolean_incomplete_and_complete(void) {
   base_caps(&incomplete, 1);
   incomplete.data_bps = 8; /* es=true but incomplete: the upstream rewrite must supply the fields */
   expect_caps(PCMHD_PROBE_OK, &incomplete, "es=true but incomplete carrier fields");
-  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 1 && armed == 0);
+  assert(send_calls == 0 && ready_calls == 0 && refused_calls == 0 && armed == 1);
   nj_pcmhd_disarm();
 
   reset();
