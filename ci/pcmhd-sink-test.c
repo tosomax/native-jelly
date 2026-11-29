@@ -150,8 +150,12 @@ static int fake_neutralize_renderer_probes(GstPad *pad, uint64_t session) {
   (void)pad;
   (void)session;
   neutralize_calls++;
-  if (neutralize_result)
+  if (neutralize_result) {
     atomic_store_explicit(&renderer_probe_suppressed, 1, memory_order_relaxed);
+  } else {
+    /* The real neutralizer refuses before returning 0; mirror that Rust-visible transition. */
+    nj_pcmhd_sink_refused(session);
+  }
   return neutralize_result;
 }
 
