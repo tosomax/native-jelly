@@ -1312,7 +1312,8 @@ static void test_deferred_caps_path_synthesizes_segment(void) {
   deferred_caps_thread(d);
 
   assert(segment_init_calls == 1 && new_segment_calls == 2);
-  assert(send_to_probe_calls >= 1 && send_to_peer_calls >= 2);
+  assert(send_calls == 3 && send_to_probe_calls == 2 && send_to_peer_calls == 1);
+  assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
   assert(strstr(hook_log_blob, "synthetic segment sent to peer/renderer ok=1/1"));
   assert(strstr(hook_log_blob, "deferred carrier caps sent rate=48000 ok=1"));
   assert(strstr(hook_log_blob, "stream-start/segment/carrier CAPS ready; feed may start"));
