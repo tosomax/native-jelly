@@ -188,9 +188,11 @@ static _Atomic unsigned told_parent;
 /* The peer-injection result is logged once per session, even when the trigger supplies the caps. */
 static _Atomic unsigned told_carrier_caps;
 static _Atomic unsigned told_peer_send;
-/* stream-start / segment are forwarded once per session each. */
+/* stream-start / segment are forwarded to the peer and to the renderer once per session each. */
 static _Atomic unsigned told_start_forward;
 static _Atomic unsigned told_segment_forward;
+static _Atomic unsigned told_start_renderer;
+static _Atomic unsigned told_segment_renderer;
 /* The audio appsrc caps property is set/logged once per session. */
 static _Atomic unsigned told_appsrc_caps;
 /* One deferred carrier CAPS per installation. */
@@ -417,6 +419,8 @@ static void reset_counters_locked(void) {
   atomic_store_explicit(&told_peer_send, 0, memory_order_relaxed);
   atomic_store_explicit(&told_start_forward, 0, memory_order_relaxed);
   atomic_store_explicit(&told_segment_forward, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_start_renderer, 0, memory_order_relaxed);
+  atomic_store_explicit(&told_segment_renderer, 0, memory_order_relaxed);
   atomic_store_explicit(&told_appsrc_caps, 0, memory_order_relaxed);
   atomic_store_explicit(&deferred_pending, 0, memory_order_relaxed);
   event_log_session = 0;
@@ -860,10 +864,12 @@ static int on_event(GstPad *pad, void *info, void *user) {
 
 /* libpf's probe on audioresample0:src also drops sticky stream-start and segment events. Without
  * them the renderer logs "Got data flow before stream-start/segment event" and crashes in libaa.
- * Forward a COPY to the peer (send_event consumes its argument); the original keeps flowing so the
- * libpf probe still sees its expected state. */
+ * Forward a COPY to the peer (send_event consumes it), and a SECOND copy directly to the saved sink
+ * pad: the queue stopped these events before the renderer. The original keeps flowing so the libpf
+ * probe still sees its expected state. */
 static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t session,
-                                   const char *kind, _Atomic unsigned *told) {
+                                   const char *kind, _Atomic unsigned *told,
+                                   _Atomic unsigned *told_direct) {
   GstPad *peer = s.get_peer(pad);
   if (!peer) {
     sink_log("session=%llu %s peer unavailable; original preserved",
@@ -884,6 +890,24 @@ static void forward_sticky_to_peer(GstPad *pad, GstEvent *event, uint64_t sessio
   if (atomic_fetch_add_explicit(told, 1, memory_order_relaxed) == 0)
     sink_log("session=%llu forwarded %s to audioresample peer ok=%d",
              (unsigned long long)session, kind, ok);
+
+  /* The peer path only reaches audio-sink-Queue:src. Deliver a separate copy to the renderer's
+   * sink pad so it sees the sticky events before data flow. No extra pad reference is needed: the
+   * sink probe holds probe_pad alive and we are in the same generation. */
+  if (!probe_pad || !nj_pcmhd_armed_load() || session != nj_pcmhd_session_load())
+    return;
+  GstEvent *direct = s.copy_event(event);
+  if (!direct) {
+    sink_log("session=%llu %s renderer copy failed; original preserved",
+             (unsigned long long)session, kind);
+    return;
+  }
+  in_src_rewrite = 1;
+  int direct_ok = s.send_event(probe_pad, direct);
+  in_src_rewrite = 0;
+  if (atomic_fetch_add_explicit(told_direct, 1, memory_order_relaxed) == 0)
+    sink_log("session=%llu forwarded %s to renderer ok=%d",
+             (unsigned long long)session, kind, direct_ok);
 }
 
 /* audioresample src pad: libpf installs a probe on this very pad that DROPS CAPS and sticky events
@@ -906,11 +930,13 @@ static int on_resample_event(GstPad *pad, void *info, void *user) {
     return PCMHD_PROBE_OK;
   /* Sticky events first: the renderer needs them before any data flow. */
   if (s.event_has_name(event, "GstEventStreamStart") || s.event_has_name(event, "stream-start")) {
-    forward_sticky_to_peer(pad, event, session, "stream-start", &told_start_forward);
+    forward_sticky_to_peer(pad, event, session, "stream-start",
+                           &told_start_forward, &told_start_renderer);
     return PCMHD_PROBE_OK;
   }
   if (s.event_has_name(event, "GstEventSegment") || s.event_has_name(event, "segment")) {
-    forward_sticky_to_peer(pad, event, session, "segment", &told_segment_forward);
+    forward_sticky_to_peer(pad, event, session, "segment",
+                           &told_segment_forward, &told_segment_renderer);
     return PCMHD_PROBE_OK;
   }
   if (!s.event_has_name(event, "GstEventCaps"))

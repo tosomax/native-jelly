@@ -190,9 +190,17 @@ check('stream-start and segment copies are forwarded to the peer before data flo
       and 's.event_has_name(event, "GstEventStreamStart")' in hook
       and 's.event_has_name(event, "GstEventSegment")' in hook
       and 'forwarded %s to audioresample peer ok=%d' in hook
+      and 'GstEvent *direct = s.copy_event(event);' in hook
+      and 'int direct_ok = s.send_event(probe_pad, direct);' in hook
+      and 'forwarded %s to renderer ok=%d' in hook
       and 'static GstEvent *fake_event_copy(const GstEvent *event)' in harness
+      and 'install_sink_and_resample_for_test' in harness
+      and 'send_to_peer_calls' in harness
+      and 'send_to_probe_calls' in harness
       and 'forwarded stream-start to audioresample peer ok=1' in harness
-      and 'forwarded segment to audioresample peer ok=0' in harness)
+      and 'forwarded stream-start to renderer ok=1' in harness
+      and 'forwarded segment to audioresample peer ok=0' in harness
+      and 'forwarded segment to renderer ok=0' in harness)
 check('carrier rewrite keeps the negotiated rate and sets the data clock separately',
       'static void carrier_caps_text(int rate, uint64_t mask, char *out, size_t size)' in hook
       and 'rate=(int)%d' in hook

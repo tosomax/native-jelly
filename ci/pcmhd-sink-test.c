@@ -115,6 +115,9 @@ static char last_caps_string[512];
 static GstPad audio_queue_pad; /* the peer sink pad (audio-queue:sink) */
 static int peer_missing;
 static int get_peer_calls;
+static int copy_calls;
+static int send_to_peer_calls;
+static int send_to_probe_calls;
 static GstPad *last_send_pad;
 static GstElement resample_element;
 static GstElement audio_appsrc;
@@ -233,6 +236,10 @@ static int fake_send_event(GstPad *pad, GstEvent *event) {
   send_calls++;
   last_sent = event;
   last_send_pad = pad;
+  if (pad == &audio_queue_pad)
+    send_to_peer_calls++;
+  else if (probe_pad && pad == probe_pad)
+    send_to_probe_calls++;
   if (send_result && pad->callback) {
     FakeProbeInfo info = { event };
     nested_return = pad->callback(pad, &info, pad->user);
@@ -252,6 +259,7 @@ static GstEvent *fake_event_new_caps(GstCaps *caps) {
 static GstStructure copied_event_structure;
 static GstEvent copied_event;
 static GstEvent *fake_event_copy(const GstEvent *event) {
+  copy_calls++;
   if (!event)
     return 0;
   memset(&copied_event_structure, 0, sizeof(copied_event_structure));
@@ -495,6 +503,9 @@ static void reset(void) {
   audio_queue_pad.named.name = "audio-queue:sink";
   peer_missing = 0;
   get_peer_calls = 0;
+  copy_calls = 0;
+  send_to_peer_calls = 0;
+  send_to_probe_calls = 0;
   reset_counters_locked();
 }
 
@@ -536,6 +547,16 @@ static int install_resample_for_test(void) {
   assert(src_probes[0].pad->probes == 1 && src_probes[0].pad->named.refs == 1);
   assert(!probe_pad); /* the audioresample path must not install a sink probe */
   return 0;
+}
+
+/* The sticky-event tests need both probes: the src probe to receive the event, the sink probe
+ * (probe_pad) to receive the direct copy that bypasses the queue. */
+static void install_sink_and_resample_for_test(void) {
+  armed = 1;
+  assert(gst_element_factory_make("audiosink", 0));
+  assert(probe_pad && probe_id && probe_pad->probes == 1);
+  assert(gst_element_factory_make("audioresample", 0));
+  assert(src_probes_count == 1 && src_probes[0].pad && src_probes[0].id);
 }
 
 static int invoke_resample_event(const char *structure_name, GstStructure *st) {
@@ -977,35 +998,50 @@ static void test_audioresample_caps_via_peer(void) {
   assert(strstr(hook_log_blob, "audioresample caps via peer rate=48000 ok=0"));
   nj_pcmhd_disarm();
 
-  /* Sticky events dropped by libpf's probe are forwarded to the peer as COPIES. */
+  /* Sticky events dropped by libpf's probe are forwarded to the peer AND directly to the sink pad:
+   * two distinct copies, two sends. The queue stopped these before the renderer. */
   reset();
-  install_resample_for_test();
+  install_sink_and_resample_for_test();
   base_caps(&st, 0);
   assert(invoke_resample_event("GstEventStreamStart", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 1 && last_send_pad == &audio_queue_pad && last_sent == &copied_event);
+  assert(copy_calls == 2 && send_calls == 2);
+  assert(send_to_peer_calls == 1 && send_to_probe_calls == 1 && last_send_pad == probe_pad);
   assert(get_peer_calls == 1 && audio_queue_pad.named.refs == 0);
   assert(strstr(hook_log_blob, "forwarded stream-start to audioresample peer ok=1"));
+  assert(strstr(hook_log_blob, "forwarded stream-start to renderer ok=1"));
   assert(invoke_resample_event("GstEventStreamStart", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 2 && get_peer_calls == 2 && audio_queue_pad.named.refs == 0);
+  assert(send_calls == 4 && copy_calls == 4 && get_peer_calls == 2);
   assert(count_needles(hook_log_blob, "forwarded stream-start to audioresample peer") == 1);
+  assert(count_needles(hook_log_blob, "forwarded stream-start to renderer") == 1);
   nj_pcmhd_disarm();
 
   reset();
-  install_resample_for_test();
+  install_sink_and_resample_for_test();
   base_caps(&st, 0);
   assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 1 && last_sent == &copied_event && audio_queue_pad.named.refs == 0);
+  assert(copy_calls == 2 && send_to_peer_calls == 1 && send_to_probe_calls == 1);
   assert(strstr(hook_log_blob, "forwarded segment to audioresample peer ok=1"));
+  assert(strstr(hook_log_blob, "forwarded segment to renderer ok=1"));
   nj_pcmhd_disarm();
 
-  /* A refused sticky send is logged but the original still passes through. */
+  /* A refused send is logged for both paths; the original still passes through. */
   reset();
-  install_resample_for_test();
+  install_sink_and_resample_for_test();
   send_result = 0;
   base_caps(&st, 0);
   assert(invoke_resample_event("GstEventSegment", &st) == PCMHD_PROBE_OK);
-  assert(send_calls == 1 && audio_queue_pad.named.refs == 0);
+  assert(send_calls == 2 && send_to_probe_calls == 1 && audio_queue_pad.named.refs == 0);
   assert(strstr(hook_log_blob, "forwarded segment to audioresample peer ok=0"));
+  assert(strstr(hook_log_blob, "forwarded segment to renderer ok=0"));
+  nj_pcmhd_disarm();
+
+  /* Without a sink probe, only the peer receives the copy: no renderer send or log. */
+  reset();
+  install_resample_for_test();
+  base_caps(&st, 0);
+  assert(invoke_resample_event("GstEventStreamStart", &st) == PCMHD_PROBE_OK);
+  assert(send_to_peer_calls == 1 && send_to_probe_calls == 0 && copy_calls == 1);
+  assert(!strstr(hook_log_blob, "forwarded stream-start to renderer"));
   nj_pcmhd_disarm();
 
   /* Already-carrier, non-audio and unsupported rate are untouched. */

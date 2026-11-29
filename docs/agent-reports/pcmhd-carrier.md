@@ -708,3 +708,22 @@ Ora `on_resample_event()` riconosce anche `GstEventStreamStart` e `GstEventSegme
 
 La CAPS carrier resta invariata (costruita con `carrier_caps_text`/override e inviata al peer). Non
 sono state toccate le caps di `audio-app-es`, il primer Rust, la probe sink o il deferred send.
+
+### Aggiornamento alla revisione `dts-pcm-sticky-renderer`
+
+Le copie di stream-start e segment ora raggiungono `audio-sink-Queue:src` (`ok=1`), ma non arrivano
+a `lgaudiorender0:sink`: la queue le trattiene e il renderer continua a crashare con
+`Got data flow before stream-start/segment event`.
+
+`forward_sticky_to_peer()` ora fa **due invii con due copie distinte**:
+
+1. una copia al peer del pad audioresample, come prima;
+2. una seconda copia direttamente a `probe_pad`, il sink pad salvato dalla probe del renderer. Non
+   serve un riferimento aggiuntivo: la probe lo mantiene vivo e l'invio è protetto dal controllo di
+   sessione/gate armed.
+
+Il peer resta quindi il percorso normale, mentre l'invio diretto garantisce che il renderer riceva
+gli sticky event prima di qualsiasi buffer. Log una volta per sessione anche per l'esito diretto:
+`session=N forwarded <tipo> to renderer ok=<0|1>`. Se `probe_pad` manca o la sessione non è corrente
+non viene fatto il secondo invio. La CAPS carrier, le caps di `audio-app-es`, il primer e il deferred
+send restano invariati.
