@@ -1427,11 +1427,11 @@ unsigned long gst_pad_add_probe(GstPad *pad, unsigned int type,
       && pad == current_pad && type == 0x40)
     suppress = 1;
   pthread_mutex_unlock(&pcmhd_lock);
-  if (armed && atomic_fetch_add_explicit(&told_add_probe_observe, 1, memory_order_relaxed) < 8)
-    sink_log("session=%llu add_probe observed pad=%p current=%p type=0x%x callback=%p probe_session=%llu suppress=%d",
-             (unsigned long long)session, (void *)pad, (void *)current_pad, type,
-             (void *)callback, (unsigned long long)current_session, suppress);
   add_probe_fn real = real_add_probe();
+  if (atomic_fetch_add_explicit(&told_add_probe_observe, 1, memory_order_relaxed) < 8)
+    sink_log("session=%llu add_probe observed armed=%d pad=%p current=%p type=0x%x callback=%p probe_session=%llu suppress=%d real=%p",
+             (unsigned long long)session, armed, (void *)pad, (void *)current_pad, type,
+             (void *)callback, (unsigned long long)current_session, suppress, (void *)real);
   if (!real)
     return 0;
   if (suppress) {
